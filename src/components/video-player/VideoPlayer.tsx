@@ -43,6 +43,89 @@ function validMeta(v: string | number | null | undefined): string | null {
   return !s || s === '—' || s === '-' ? null : s
 }
 
+/* =====================================================================
+   移动端影院专用精致图标：大开口 10s 快退/快进弧线（数字不碰线）+ 柔和圆角暂停/播放
+   ===================================================================== */
+
+function SkipBack10Icon({ size = 30 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden>
+      <path
+        d="M11.6 7.4A10.5 10.5 0 1 1 6.3 19.6"
+        stroke="currentColor"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+      />
+      <path
+        d="M12.2 4.2L9.4 7.7L13.4 9.5"
+        stroke="currentColor"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <text
+        x="16.2"
+        y="20.4"
+        textAnchor="middle"
+        fill="currentColor"
+        fontSize="9.6"
+        fontWeight="700"
+        fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
+      >
+        10
+      </text>
+    </svg>
+  )
+}
+
+function SkipForward10Icon({ size = 30 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" fill="none" aria-hidden>
+      <path
+        d="M20.4 7.4A10.5 10.5 0 1 0 25.7 19.6"
+        stroke="currentColor"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+      />
+      <path
+        d="M19.8 4.2L22.6 7.7L18.6 9.5"
+        stroke="currentColor"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <text
+        x="15.8"
+        y="20.4"
+        textAnchor="middle"
+        fill="currentColor"
+        fontSize="9.6"
+        fontWeight="700"
+        fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
+      >
+        10
+      </text>
+    </svg>
+  )
+}
+
+function SoftPauseIcon({ size = 26 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+      <rect x="6" y="4.5" width="4.2" height="15" rx="1.8" />
+      <rect x="13.8" y="4.5" width="4.2" height="15" rx="1.8" />
+    </svg>
+  )
+}
+
+function SoftPlayIcon({ size = 28 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden className="translate-x-[1.5px]">
+      <path d="M7.6 4.86C6.73 4.35 5.65 4.98 5.65 5.98V18.02C5.65 19.02 6.73 19.65 7.6 19.14L17.92 13.12C18.78 12.62 18.78 11.38 17.92 10.88L7.6 4.86Z" />
+    </svg>
+  )
+}
+
 /** CSS 横屏：整个播放器旋转 90° 铺满屏幕（浏览器不支持方向锁定时兜底） */
 const ROTATED_STYLE: CSSProperties & Record<`--${string}`, string | number | undefined> = {
   position: 'fixed', top: 0, left: 0, width: '100vh', height: '100vw',
@@ -500,20 +583,19 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
           <div aria-hidden />
         )}
 
-        {/* 中央控件：移动端保留触控三键；PC 端播放时画面完全干净，仅暂停时呈现极简磨砂播放徽章 */}
+        {/* 中央控件：移动端采用通透 10s 悬浮图标 + 统一磨砂玻璃主按钮；PC 端播放时画面完全干净，仅暂停时呈现极简磨砂播放徽章 */}
         {variant === 'mobile' ? (
-          <div className="flex items-center justify-center gap-9 sm:gap-12">
+          <div className="flex items-center justify-center gap-10 sm:gap-14">
             <button
               type="button"
               onClick={() => skip(-SEEK_STEP)}
               aria-label={`后退 ${SEEK_STEP} 秒`}
               className={cn(
-                'relative inline-flex h-12 w-12 items-center justify-center rounded-full bg-black/40 text-white/95 ring-1 ring-white/15 backdrop-blur-md transition-transform active:scale-90',
+                'inline-flex h-14 w-14 items-center justify-center rounded-full text-white/90 drop-shadow-[0_2px_10px_rgba(0,0,0,.65)] transition-all duration-150 active:scale-90 active:bg-white/15 active:text-white',
                 visible && 'pointer-events-auto',
               )}
             >
-              <RotateCcw size={22} strokeWidth={1.9} />
-              <span className="pointer-events-none absolute mt-0.5 text-[9px] font-bold tabular-nums">10</span>
+              <SkipBack10Icon size={32} />
             </button>
 
             {!(buffering && !paused) ? (
@@ -522,17 +604,14 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
                 onClick={togglePlay}
                 aria-label={paused ? '播放' : '暂停'}
                 className={cn(
-                  'inline-flex h-[68px] w-[68px] items-center justify-center rounded-full transition-transform active:scale-90',
-                  paused
-                    ? 'bg-[#f2f3f5] text-[#0e0f12] shadow-[0_10px_30px_rgba(0,0,0,.55)]'
-                    : 'bg-black/45 text-white ring-1 ring-white/25 backdrop-blur-md',
+                  'inline-flex h-[64px] w-[64px] items-center justify-center rounded-full bg-black/45 text-[#f2f3f5] ring-1 ring-white/20 shadow-[0_12px_32px_rgba(0,0,0,.5)] backdrop-blur-md transition-all duration-150 active:scale-90 active:bg-black/65',
                   visible && 'pointer-events-auto',
                 )}
               >
-                {paused ? <Play size={28} fill="currentColor" className="translate-x-0.5" /> : <Pause size={26} fill="currentColor" />}
+                {paused ? <SoftPlayIcon size={28} /> : <SoftPauseIcon size={25} />}
               </button>
             ) : (
-              <span className="h-[68px] w-[68px]" />
+              <span className="h-[64px] w-[64px]" />
             )}
 
             <button
@@ -540,12 +619,11 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
               onClick={() => skip(SEEK_STEP)}
               aria-label={`快进 ${SEEK_STEP} 秒`}
               className={cn(
-                'relative inline-flex h-12 w-12 items-center justify-center rounded-full bg-black/40 text-white/95 ring-1 ring-white/15 backdrop-blur-md transition-transform active:scale-90',
+                'inline-flex h-14 w-14 items-center justify-center rounded-full text-white/90 drop-shadow-[0_2px_10px_rgba(0,0,0,.65)] transition-all duration-150 active:scale-90 active:bg-white/15 active:text-white',
                 visible && 'pointer-events-auto',
               )}
             >
-              <RotateCw size={22} strokeWidth={1.9} />
-              <span className="pointer-events-none absolute mt-0.5 text-[9px] font-bold tabular-nums">10</span>
+              <SkipForward10Icon size={32} />
             </button>
           </div>
         ) : (
@@ -560,7 +638,7 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
                   visible && 'pointer-events-auto',
                 )}
               >
-                <Play size={26} fill="currentColor" strokeWidth={1.6} strokeLinejoin="round" className="translate-x-0.5" />
+                <SoftPlayIcon size={28} />
               </button>
             )}
           </div>

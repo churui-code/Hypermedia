@@ -1152,10 +1152,12 @@ const server = http.createServer(async (req, res) => {
         if (!pairs.length) return;
         const all = readProgress();
         let changed = false;
+        const idPairs = [];
         for (const [oldRel, newRel] of pairs) {
           const oldId = hashId(oldRel);
           if (newRel) {
             const newId = hashId(newRel);
+            idPairs.push([oldId, newId]);
             if (dstRoot) {
               const newFull = path.join(dstRoot.dir, ...newRel.split('/'));
               mediaStore.migrateEntry(oldId, { id: newId, rootId: dstRoot.id, rel: newRel, fullPath: newFull });
@@ -1167,6 +1169,7 @@ const server = http.createServer(async (req, res) => {
               changed = true;
             }
           } else {
+            idPairs.push([oldId, null]);
             mediaStore.migrateEntry(oldId, null);
             mediaCache.removeCache(oldId);
             if (all[oldId]) {
@@ -1175,6 +1178,7 @@ const server = http.createServer(async (req, res) => {
             }
           }
         }
+        mediaStore.migrateUserStateIds(idPairs);
         if (changed) writeProgress(all);
       };
 
@@ -1309,6 +1313,36 @@ const server = http.createServer(async (req, res) => {
       }
 
       return sendJson(res, { error: '不支持的文件操作' }, 404);
+    }
+
+    // 跨设备同步「我的标签」与「我的片单」（持久化在 SQLite user_state 表）
+    if (p === '/api/user-state' && req.method === 'GET') {
+      return sendJson(res, mediaStore.getUserState());
+    }
+
+    if (p === '/api/user-state' && req.method === 'POST') {
+      const payload = JSON.parse((await readBody(req)) || '{}');
+      let nextTags;
+      let nextWatchlist;
+      if (payload.tags !== undefined) {
+        if (!payload.tags || typeof payload.tags !== 'object' || Array.isArray(payload.tags)) {
+          return sendJson(res, { error: 'tags 格式无效' }, 400);
+        }
+        nextTags = {};
+        for (const [k, v] of Object.entries(payload.tags)) {
+          if (!Array.isArray(v)) continue;
+          const clean = [...new Set(v.map((x) => String(x).trim()).filter(Boolean))];
+          if (clean.length) nextTags[k] = clean;
+        }
+      }
+      if (payload.watchlist !== undefined) {
+        if (!Array.isArray(payload.watchlist)) {
+          return sendJson(res, { error: 'watchlist 格式无效' }, 400);
+        }
+        nextWatchlist = [...new Set(payload.watchlist.map((x) => String(x).trim()).filter(Boolean))];
+      }
+      const saved = mediaStore.setUserState({ tags: nextTags, watchlist: nextWatchlist });
+      return sendJson(res, { ok: true, ...saved });
     }
 
     if (p === '/api/progress' && req.method === 'GET') {

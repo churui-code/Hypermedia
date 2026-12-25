@@ -4,8 +4,8 @@ import type { LayoutProps } from '@/layout'
 import type { Movie } from '@/types'
 import { lanHost } from '@/lib/lan'
 import {
-  loadCardPreview, loadClipsAutonext, loadSearchHistory, loadTags,
-  saveCardPreview, saveClipsAutonext, saveSearchHistory, saveTags, type TagMap,
+  loadCardPreview, loadClipsAutonext, loadSearchHistory,
+  saveCardPreview, saveClipsAutonext, saveSearchHistory,
 } from '@/lib/local'
 import {
   allTags, episodeAsMovie, episodeToPlay, isClip, isHidden, isPlayable,
@@ -40,7 +40,7 @@ function parentBrowse(loc: BrowseLoc): BrowseLoc | null {
 /** PC 端全新外壳：左侧边栏 + 宽屏主舞台（与移动端方向 C 视觉体系完全统一） */
 export function DesktopLayout({
   data, progress, error, onReload, onClearProgress, onToast, onLogout,
-  watchlist, onToggleWatchlist, onProgress,
+  watchlist, onToggleWatchlist, tags, onTagsChange, onProgress,
 }: DesktopLayoutProps) {
   const allMovies = useMemo(() => data?.movies || [], [data])
   const movies = useMemo(() => allMovies.filter((m) => !isClip(m)), [allMovies])
@@ -56,7 +56,6 @@ export function DesktopLayout({
   const [activeTag, setActiveTag] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchHistory, setSearchHistory] = useState<string[]>(() => loadSearchHistory())
-  const [tags, setTags] = useState<TagMap>(() => loadTags())
   const [cardPreview, setCardPreview] = useState(() => loadCardPreview())
   const [clipsAutonext, setClipsAutonext] = useState(() => loadClipsAutonext())
   const [detail, setDetail] = useState<Movie | null>(null)
@@ -133,15 +132,6 @@ export function DesktopLayout({
     if (!watching) return null
     return (watching.parentId && allMovies.find((x) => x.id === watching.parentId)) || watching
   }, [watching, allMovies])
-
-  const setMovieTags = useCallback((m: Movie, next: string[]) => {
-    setTags((prev) => {
-      const copy = { ...prev }
-      if (next.length) copy[m.id] = next; else delete copy[m.id]
-      saveTags(copy)
-      return copy
-    })
-  }, [])
 
   const openSearchKeyword = useCallback((q: string) => {
     const v = q.trim()
@@ -362,7 +352,7 @@ export function DesktopLayout({
             onOpenDetail={openDetail}
             onOpenActor={openSearchKeyword}
             onToggleWatchlist={onToggleWatchlist}
-            onTagsChange={setMovieTags}
+            onTagsChange={onTagsChange}
             onProgress={onProgress}
           />
         )}
@@ -401,7 +391,7 @@ export function DesktopLayout({
         onActor={openSearchKeyword}
         onDetail={openDetail}
         onToggleWatchlist={onToggleWatchlist}
-        onTagsChange={setMovieTags}
+        onTagsChange={onTagsChange}
       />
       <ConfirmDialog
         open={!!confirm}

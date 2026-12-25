@@ -131,6 +131,31 @@ export async function clearProgress(): Promise<void> {
   }
 }
 
+/* ---------- 跨设备同步「我的标签」与「我的片单」 ---------- */
+
+export interface UserState {
+  tags: Record<string, string[]>
+  watchlist: string[]
+}
+
+export async function fetchUserState(): Promise<UserState> {
+  const r = await fetch('/api/user-state')
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function pushUserState(patch: Partial<UserState>): Promise<void> {
+  try {
+    await fetch('/api/user-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    })
+  } catch {
+    /* 离线时仅保留本地 */
+  }
+}
+
 /* ---------- 文件与文件夹管理 API ---------- */
 
 export interface DirTreeRoot {

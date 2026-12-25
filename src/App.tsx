@@ -9,11 +9,11 @@ import { MobileLayout } from '@/layouts/MobileLayout'
 import { getClientType, isTouchLayout } from '@/lib/device'
 import {
   ApiError, checkSession, logout,
-  fetchMovies, fetchProgress, loadLocalProgress, saveLocalProgress,
+  fetchMovies, fetchProgress, fetchUserState, pushUserState, loadLocalProgress, saveLocalProgress,
   pushProgress, clearProgress,
 } from '@/lib/api'
 import {
-  loadWatchlist, saveWatchlist,
+  loadTags, loadWatchlist, saveTags, saveWatchlist, type TagMap,
 } from '@/lib/local'
 
 export default function App() {
@@ -21,6 +21,7 @@ export default function App() {
   const [data, setData] = useState<MovieResponse | null>(null)
   const [progress, setProgress] = useState<ProgressMap>({})
   const [watchlist, setWatchlist] = useState<string[]>(() => loadWatchlist())
+  const [tags, setTags] = useState<TagMap>(() => loadTags())
   const [error, setError] = useState('')
   const client = getClientType()
   const touch = isTouchLayout(client)
@@ -36,9 +37,34 @@ export default function App() {
 
   const reload = useCallback(async (forceRefresh = false) => {
     try {
-      const [movieData, serverProgress] = await Promise.all([fetchMovies(forceRefresh), fetchProgress()])
+      const [movieData, serverProgress, userState] = await Promise.all([
+        fetchMovies(forceRefresh),
+        fetchProgress(),
+        fetchUserState().catch(() => null),
+      ])
       setData(movieData)
       setProgress({ ...serverProgress, ...loadLocalProgress() })
+
+      if (userState) {
+        // 首次迁移：若服务端为空而本机已有旧标签/片单，自动同步到服务端，之后以服务端为跨设备准绳
+        const localTags = loadTags()
+        const localWl = loadWatchlist()
+        const serverHasTags = Object.keys(userState.tags || {}).length > 0
+        const serverHasWl = (userState.watchlist || []).length > 0
+
+        const mergedTags = serverHasTags ? userState.tags : localTags
+        const mergedWl = serverHasWl ? userState.watchlist : localWl
+        setTags(mergedTags)
+        setWatchlist(mergedWl)
+        saveTags(mergedTags)
+        saveWatchlist(mergedWl)
+
+        const needPush: { tags?: TagMap; watchlist?: string[] } = {}
+        if (!serverHasTags && Object.keys(localTags).length > 0) needPush.tags = localTags
+        if (!serverHasWl && localWl.length > 0) needPush.watchlist = localWl
+        if (needPush.tags || needPush.watchlist) pushUserState(needPush)
+      }
+
       setError('')
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
@@ -71,10 +97,22 @@ export default function App() {
       const has = prev.includes(m.id)
       const next = has ? prev.filter((id) => id !== m.id) : [...prev, m.id]
       saveWatchlist(next)
+      pushUserState({ watchlist: next })
       showToast(has ? '已从我的片单移除' : '已加入我的片单')
       return next
     })
   }, [showToast])
+
+  const handleTagsChange = useCallback((m: Movie, nextMovieTags: string[]) => {
+    setTags((prev) => {
+      const copy = { ...prev }
+      if (nextMovieTags.length) copy[m.id] = nextMovieTags
+      else delete copy[m.id]
+      saveTags(copy)
+      pushUserState({ tags: copy })
+      return copy
+    })
+  }, [])
 
   const handleClearProgress = useCallback(async () => {
     setProgress({})
@@ -107,6 +145,8 @@ export default function App() {
     onLogout: handleLogout,
     watchlist,
     onToggleWatchlist: handleToggleWatchlist,
+    tags,
+    onTagsChange: handleTagsChange,
   }
 
   return (

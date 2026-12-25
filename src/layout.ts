@@ -1,4 +1,5 @@
 import type { Movie, MovieResponse, ProgressMap } from '@/types'
+import type { TagMap } from '@/lib/local'
 
 export interface LayoutProps {
   data: MovieResponse | null
@@ -16,4 +17,6 @@ export interface LayoutProps {
   onLogout: () => void
   watchlist: string[]
   onToggleWatchlist: (m: Movie) => void
+  tags: TagMap
+  onTagsChange: (m: Movie, next: string[]) => void
 }

@@ -88,6 +88,11 @@ function createSqliteStore(DatabaseSync, dbFile) {
       updated_at INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_media_root_rel ON media_files(root_id, rel);
+    CREATE TABLE IF NOT EXISTS user_state (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
   `);
 
   const stmtAll = db.prepare('SELECT * FROM media_files');
@@ -124,6 +129,23 @@ function createSqliteStore(DatabaseSync, dbFile) {
   const stmtUpdateThumb = db.prepare('UPDATE media_files SET thumb_status = ?, updated_at = ? WHERE id = ?');
   const stmtUpdatePreview = db.prepare('UPDATE media_files SET preview_status = ?, updated_at = ? WHERE id = ?');
   const stmtResetMediaCache = db.prepare("UPDATE media_files SET thumb_status = 'pending', preview_status = 'pending', updated_at = ?");
+  const stmtGetState = db.prepare('SELECT value FROM user_state WHERE key = ?');
+  const stmtSetState = db.prepare(`
+    INSERT INTO user_state (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+
+  const readStateKey = (key, fallback) => {
+    try {
+      const row = stmtGetState.get(key);
+      return row ? JSON.parse(row.value) : fallback;
+    } catch {
+      return fallback;
+    }
+  };
+  const writeStateKey = (key, val) => {
+    stmtSetState.run(key, JSON.stringify(val), Date.now());
+  };
 
   const getAllMap = () => {
     const map = new Map();
@@ -280,10 +302,63 @@ function createSqliteStore(DatabaseSync, dbFile) {
       }
       return { engine: 'sqlite', total: rows.length, probed, thumbs, previews };
     },
+    getUserState() {
+      const tags = readStateKey('tags', {});
+      const watchlist = readStateKey('watchlist', []);
+      return {
+        tags: tags && typeof tags === 'object' && !Array.isArray(tags) ? tags : {},
+        watchlist: Array.isArray(watchlist) ? watchlist : [],
+      };
+    },
+    setUserState({ tags, watchlist }) {
+      const cur = this.getUserState();
+      const nextTags = tags !== undefined ? tags : cur.tags;
+      const nextWl = watchlist !== undefined ? watchlist : cur.watchlist;
+      if (tags !== undefined) writeStateKey('tags', nextTags);
+      if (watchlist !== undefined) writeStateKey('watchlist', nextWl);
+      return { tags: nextTags, watchlist: nextWl };
+    },
+    migrateUserStateIds(idPairs) {
+      if (!idPairs.length) return;
+      const cur = this.getUserState();
+      const nextTags = { ...cur.tags };
+      let nextWl = [...cur.watchlist];
+      let tagsChanged = false;
+      let wlChanged = false;
+      for (const [oldId, newId] of idPairs) {
+        if (oldId in nextTags) {
+          if (newId && newId !== oldId) nextTags[newId] = nextTags[oldId];
+          if (!newId || newId !== oldId) { delete nextTags[oldId]; tagsChanged = true; }
+        }
+        if (nextWl.includes(oldId)) {
+          nextWl = newId ? [...new Set(nextWl.map((x) => (x === oldId ? newId : x)))] : nextWl.filter((x) => x !== oldId);
+          wlChanged = true;
+        }
+      }
+      if (tagsChanged) writeStateKey('tags', nextTags);
+      if (wlChanged) writeStateKey('watchlist', nextWl);
+    },
   };
 }
 
 function createJsonStore(jsonFile) {
+  const stateFile = path.join(path.dirname(jsonFile), 'user-state.json');
+  const readJsonState = () => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      return {
+        tags: parsed?.tags && typeof parsed.tags === 'object' && !Array.isArray(parsed.tags) ? parsed.tags : {},
+        watchlist: Array.isArray(parsed?.watchlist) ? parsed.watchlist : [],
+      };
+    } catch {
+      return { tags: {}, watchlist: [] };
+    }
+  };
+  const writeJsonState = (st) => {
+    const tmp = `${stateFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(st, null, 2), 'utf8');
+    fs.renameSync(tmp, stateFile);
+  };
   let cache = new Map();
   try {
     const raw = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
@@ -425,6 +500,34 @@ function createJsonStore(jsonFile) {
         if (r.previewStatus === 'done') previews++;
       }
       return { engine: 'json', total: cache.size, probed, thumbs, previews };
+    },
+    getUserState: readJsonState,
+    setUserState({ tags, watchlist }) {
+      const cur = readJsonState();
+      const next = {
+        tags: tags !== undefined ? tags : cur.tags,
+        watchlist: watchlist !== undefined ? watchlist : cur.watchlist,
+      };
+      writeJsonState(next);
+      return next;
+    },
+    migrateUserStateIds(idPairs) {
+      if (!idPairs.length) return;
+      const cur = readJsonState();
+      const nextTags = { ...cur.tags };
+      let nextWl = [...cur.watchlist];
+      let changed = false;
+      for (const [oldId, newId] of idPairs) {
+        if (oldId in nextTags) {
+          if (newId && newId !== oldId) nextTags[newId] = nextTags[oldId];
+          if (!newId || newId !== oldId) { delete nextTags[oldId]; changed = true; }
+        }
+        if (nextWl.includes(oldId)) {
+          nextWl = newId ? [...new Set(nextWl.map((x) => (x === oldId ? newId : x)))] : nextWl.filter((x) => x !== oldId);
+          changed = true;
+        }
+      }
+      if (changed) writeJsonState({ tags: nextTags, watchlist: nextWl });
     },
   };
 }

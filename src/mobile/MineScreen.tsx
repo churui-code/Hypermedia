@@ -1,10 +1,10 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Check, ChevronRight, CircleAlert, Clapperboard, FolderOpen, LogOut, RefreshCw, Trash2, Wifi } from 'lucide-react'
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { Check, ChevronRight, CircleAlert, Clapperboard, FolderOpen, LogOut, RefreshCw, Sparkles, Trash2, Wifi } from 'lucide-react'
 import { Switch } from '@/components/ui/switch'
-import { ApiError, updateLibraryDirs } from '@/lib/api'
+import { ApiError, clearMediaCache, fetchCacheStatus, updateLibraryDirs, warmMediaCache } from '@/lib/api'
 import { lanHost } from '@/lib/lan'
 import { cn } from '@/lib/utils'
-import type { Movie, MovieResponse, ProgressItem, ProgressMap } from '@/types'
+import type { CacheStatus, Movie, MovieResponse, ProgressItem, ProgressMap } from '@/types'
 import { Cover } from '@/components/Cover'
 import { continueList, progressPct, remainText, workProgress } from '@/mobile/contract'
 import { HRow, PAGE_BOTTOM, PageTop, Pill } from '@/mobile/ui'
@@ -36,18 +36,59 @@ export interface MineScreenProps {
   onPlay: (m: Movie) => void
   /** 点片单卡看详情 */
   onDetail: (m: Movie) => void
+  onToast?: (msg: string) => void
 }
 
-export function MineScreen({ data, movies, progress, watchlist, onRescan, onDirsSaved, onCopyLan, onClearProgress, onLogout, onBack, autoNext, onAutoNextChange, cardPreview, onCardPreviewChange, onPlay, onDetail }: MineScreenProps) {
+export function MineScreen({ data, movies, progress, watchlist, onRescan, onDirsSaved, onCopyLan, onClearProgress, onLogout, onBack, autoNext, onAutoNextChange, cardPreview, onCardPreviewChange, onPlay, onDetail, onToast }: MineScreenProps) {
   const serverLib = data?.libraryDir ?? data?.libraryDirs?.[0] ?? data?.movieDirs?.[0] ?? ''
   const serverShorts = data?.shortsDir ?? data?.shortsDirs?.[0] ?? ''
   const [libPath, setLibPath] = useState(serverLib)
   const [shortsPath, setShortsPath] = useState(serverShorts)
   const [dirErr, setDirErr] = useState('')
   const [savingDirs, setSavingDirs] = useState(false)
+  const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null)
+  const [cacheBusy, setCacheBusy] = useState(false)
+
+  const refreshCacheStatus = useCallback(() => {
+    fetchCacheStatus().then(setCacheStatus).catch(() => {})
+  }, [])
 
   useEffect(() => { setLibPath(serverLib) }, [serverLib])
   useEffect(() => { setShortsPath(serverShorts) }, [serverShorts])
+  useEffect(() => { refreshCacheStatus() }, [refreshCacheStatus, data?.total])
+  useEffect(() => {
+    if (!cacheStatus?.warming) return
+    const t = window.setInterval(refreshCacheStatus, 3000)
+    return () => window.clearInterval(t)
+  }, [cacheStatus?.warming, refreshCacheStatus])
+
+  const handleWarmCache = async () => {
+    if (cacheBusy) return
+    setCacheBusy(true)
+    try {
+      const res = await warmMediaCache(true)
+      setCacheStatus(res.status)
+      onToast?.(res.queued > 0 ? `已加入 ${res.queued} 项缓存任务（播放时自动避让）` : '全部影片缓存已就绪')
+    } catch {
+      onToast?.('触发缓存预热失败')
+    } finally {
+      setCacheBusy(false)
+    }
+  }
+
+  const handleClearCache = async () => {
+    if (cacheBusy) return
+    setCacheBusy(true)
+    try {
+      const res = await clearMediaCache()
+      setCacheStatus(res.status)
+      onToast?.('已清理本机封面与预览短片缓存')
+    } catch {
+      onToast?.('清理缓存失败')
+    } finally {
+      setCacheBusy(false)
+    }
+  }
 
   if (!data) {
     return (
@@ -164,6 +205,54 @@ export function MineScreen({ data, movies, progress, watchlist, onRescan, onDirs
             </Pill>
           )}
         </form>
+      </Group>
+
+      <Group title="索引与媒体缓存">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-3 pb-3 pt-1">
+          <div>
+            <div className="text-[12px] text-m-fg-3">索引引擎</div>
+            <div className="mt-0.5 text-[16px] font-semibold uppercase text-m-fg">
+              {cacheStatus?.engine || data.capabilities?.engine || '—'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[12px] text-m-fg-3">FFmpeg 加速</div>
+            <div className="mt-0.5 text-[16px] font-semibold text-m-fg">
+              {cacheStatus ? (cacheStatus.ffmpeg ? '已就绪' : '未安装') : '…'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[12px] text-m-fg-3">封面 / 短片</div>
+            <div className="mt-0.5 text-[16px] font-semibold tabular-nums text-m-fg">
+              {cacheStatus ? `${cacheStatus.thumbCount} / ${cacheStatus.previewCount}` : '—'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[12px] text-m-fg-3">缓存占用</div>
+            <div className="mt-0.5 text-[16px] font-semibold tabular-nums text-m-fg">
+              {cacheStatus?.cacheSizeText || '—'}
+            </div>
+          </div>
+        </div>
+        <p className="text-[12px] leading-[1.5] text-m-fg-3">
+          {cacheStatus?.ffmpeg
+            ? '封面与 720p 动态短片缓存在服务端本机目录，播放 4K 正片时后台自动避让。'
+            : '服务端未安装 ffmpeg，卡片已自动回退前端抽帧；在电脑安装 ffmpeg 后重启服务可开启服务端极速缓存。'}
+        </p>
+        {(cacheStatus?.ffmpeg || (cacheStatus && cacheStatus.cacheBytes > 0)) && (
+          <div className="mt-3 flex items-center gap-2">
+            {cacheStatus?.ffmpeg && (
+              <Pill variant="solid" onClick={handleWarmCache} disabled={cacheBusy} className="h-10 flex-1 text-[13px]">
+                <Sparkles size={15} />{cacheStatus.warming ? `预热中 (${cacheStatus.queueLength})` : '预热封面与预览'}
+              </Pill>
+            )}
+            {cacheStatus && cacheStatus.cacheBytes > 0 && (
+              <Pill onClick={handleClearCache} disabled={cacheBusy} className="h-10 px-3.5 text-[13px]">
+                <Trash2 size={15} />清理
+              </Pill>
+            )}
+          </div>
+        )}
       </Group>
 
       <Group title="局域网地址">

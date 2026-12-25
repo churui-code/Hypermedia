@@ -4,7 +4,7 @@ import { TriangleAlert } from 'lucide-react'
 import type { LayoutProps } from '@/layout'
 import type { Movie } from '@/types'
 import { lanHost } from '@/lib/lan'
-import { loadSearchHistory, saveSearchHistory, loadClipsAutonext, saveClipsAutonext, loadCardPreview, saveCardPreview, loadTags, saveTags, type TagMap } from '@/lib/local'
+import { loadSearchHistory, saveSearchHistory, loadClipsAutonext, saveClipsAutonext, loadCardPreview, saveCardPreview } from '@/lib/local'
 import {
   type Tab, type PickCat,
   isClip, isPlayable, pickPool, pickCatsFor, shuffle, episodeToPlay, episodeAsMovie, allTags,
@@ -48,7 +48,7 @@ const TABS: ReadonlyArray<Tab> = ['search', 'mine', 'clips', 'browse']
  */
 export function MobileLayout({
   data, progress, error, onReload, onClearProgress, onLogout, onToast,
-  watchlist, onToggleWatchlist, onProgress,
+  watchlist, onToggleWatchlist, tags, onTagsChange, onProgress,
 }: MobileLayoutProps) {
   const allMovies = useMemo(() => data?.movies || [], [data])
   // 短视频只在「短视频」页签展示，不进首页牌堆 / 片单 / 搜索结果以外的任何地方
@@ -167,8 +167,6 @@ export function MobileLayout({
   const [confirm, setConfirm] = useState<Confirm | null>(null)
   const [clipsAutonext, setClipsAutonext] = useState(() => loadClipsAutonext())
   const [cardPreview, setCardPreview] = useState(() => loadCardPreview())
-  // 用户手动打的标签（影片 id → 标签），首页牌堆的分类
-  const [tags, setTags] = useState<TagMap>(() => loadTags())
 
   // 搜索：实时输入词 + 可选目录范围（从片库子目录进入时带入）+ 搜索历史
   const [searchQuery, setSearchQuery] = useState('')
@@ -269,14 +267,6 @@ export function MobileLayout({
     onOpenPick: () => { if (!layersRef.current.includes('pick')) applyStack([...layersRef.current, 'pick']) },
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [go, openSearch, onToggleWatchlist, onToast, allMovies, progress])
-  const setMovieTags = useCallback((m: Movie, next: string[]) => {
-    setTags((prev) => {
-      const copy = { ...prev }
-      if (next.length) copy[m.id] = next; else delete copy[m.id]
-      saveTags(copy)
-      return copy
-    })
-  }, [])
   // 打开影库或短视频文件夹：直接落到对应入口根目录（去掉多余的只读根目录列表层）
   const openBrowseRoot = useCallback((kind: 'library' | 'shorts' = 'library') => {
     const rs = rootsRef.current
@@ -428,12 +418,12 @@ export function MobileLayout({
           })}
           onBack={closeTop} autoNext={clipsAutonext} onAutoNextChange={(on) => { setClipsAutonext(on); saveClipsAutonext(on) }}
           cardPreview={cardPreview} onCardPreviewChange={(on) => { setCardPreview(on); saveCardPreview(on) }}
-          onPlay={actions.onPlay} onDetail={actions.onDetail} />
+          onPlay={actions.onPlay} onDetail={actions.onDetail} onToast={onToast} />
       )}
 
       {/* 浮层：详情（底部升起）/ 全屏抽卡 / 播放器 / 确认框，都对应一层历史 */}
       <DetailSheet movie={detailMovie} progress={detailMovie ? progress[detailMovie.id] : undefined} progressMap={progress} movies={movies}
-        tags={detailMovie ? tags[detailMovie.id] || [] : []} allTags={everyTag} onTagsChange={setMovieTags}
+        tags={detailMovie ? tags[detailMovie.id] || [] : []} allTags={everyTag} onTagsChange={onTagsChange}
         locked={playerOpen}
         inWatchlist={detailMovie ? watchlist.includes(detailMovie.id) : false}
         onClose={closeTop} {...actions} />
