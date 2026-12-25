@@ -173,7 +173,8 @@ export function useMovieStoryboard(movie: Movie, durationHint: number, enabled =
     }))
   }, [meta, duration])
 
-  const useClient = enabled && !!meta && !meta.ready && !meta.generating && isNativeSmall && frames.length > 0
+  const canUseClient = !!meta && !meta.ready && !meta.generating && isNativeSmall && frames.length > 0
+  const useClient = enabled && canUseClient
 
   useEffect(() => {
     if (!useClient) return
@@ -186,7 +187,8 @@ export function useMovieStoryboard(movie: Movie, durationHint: number, enabled =
   }, [useClient, movie, frames])
 
   const clientUrls = useMemo(() => clientFramesCache.get(movie.id) || {}, [movie.id, tick])
-  const hasSource = Boolean(meta?.ready || useClient)
+  // hasSource 表示该片具备缩略图来源（不随折叠态 enabled=false 翻转，避免收起时整栏消失）
+  const hasSource = Boolean(meta?.ready || canUseClient)
   const isLargeNoFfmpeg = Boolean(meta && !meta.ready && !meta.generating && !meta.ffmpeg && !isNativeSmall)
 
   return {
@@ -292,7 +294,11 @@ export function WatchStoryboardStrip({
           <LayoutGrid size={14} className="text-m-fg-3" />
           <span className="text-[13px] font-semibold text-m-fg">整片画面速览</span>
           <span className="text-[11.5px] text-m-fg-3">
-            {sb.loading ? '正在生成画面缩略图…' : '点击任意画面直接跳转'}
+            {collapsed
+              ? '已收起，点击右侧箭头展开'
+              : sb.loading
+                ? '正在生成画面缩略图…'
+                : '点击任意画面直接跳转'}
           </span>
         </div>
         <div className="flex items-center gap-1.5">
@@ -309,6 +315,7 @@ export function WatchStoryboardStrip({
             type="button"
             onClick={() => setCollapsed((v) => !v)}
             aria-label={collapsed ? '展开画面速览' : '收起画面速览'}
+            title={collapsed ? '展开画面速览' : '收起画面速览'}
             className="inline-flex h-7 w-7 items-center justify-center rounded-full text-m-fg-3 transition-colors hover:bg-white/[.08] hover:text-m-fg"
           >
             {collapsed ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
@@ -318,7 +325,10 @@ export function WatchStoryboardStrip({
 
       {!collapsed && sb.frames.length > 0 && (
         expanded ? (
-          <div className="mt-3 grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6">
+          <div
+            key="storyboard-grid"
+            className="mt-3 grid grid-cols-3 gap-2.5 sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6"
+          >
             {sb.frames.map((f) => {
               const active = f.index === activeIdx
               return (
@@ -327,7 +337,7 @@ export function WatchStoryboardStrip({
                   type="button"
                   onClick={() => onSeek(f.sec)}
                   className={cn(
-                    'group relative aspect-video w-full overflow-hidden rounded-lg bg-black text-left transition-transform active:scale-[.97]',
+                    'group relative aspect-video w-full overflow-hidden rounded-lg bg-black text-left transition-[box-shadow,transform] active:scale-[.97]',
                     active ? 'ring-2 ring-m-accent' : 'ring-1 ring-white/[.08] hover:ring-white/35',
                   )}
                 >
@@ -344,8 +354,9 @@ export function WatchStoryboardStrip({
           </div>
         ) : (
           <div
+            key="storyboard-strip"
             ref={rowRef}
-            className="no-scrollbar mt-2 -mx-1 flex gap-2 overflow-x-auto p-1"
+            className="no-scrollbar mt-2 -mx-1 flex flex-nowrap gap-2 overflow-x-auto p-1"
           >
             {sb.frames.map((f) => {
               const active = f.index === activeIdx
@@ -355,7 +366,7 @@ export function WatchStoryboardStrip({
                   type="button"
                   onClick={() => onSeek(f.sec)}
                   className={cn(
-                    'group relative h-[72px] w-[128px] shrink-0 overflow-hidden rounded-lg bg-black text-left transition-all active:scale-[.97]',
+                    'group relative h-[72px] w-[128px] min-w-[128px] shrink-0 overflow-hidden rounded-lg bg-black text-left transition-[box-shadow,transform] active:scale-[.97]',
                     active ? 'ring-2 ring-m-accent' : 'ring-1 ring-white/[.08] hover:ring-white/40',
                   )}
                 >
@@ -401,14 +412,17 @@ export function PlayerStoryboardOverlay({
       role="dialog"
       aria-label="整片画面速览"
       onPointerDown={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
+      onTouchMove={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
       onClick={(e) => { e.stopPropagation(); onClose() }}
-      className="pointer-events-auto absolute inset-0 z-[18] flex flex-col bg-black/[.82] p-4 backdrop-blur-md sm:p-6"
+      className="pointer-events-auto absolute inset-0 z-[18] flex flex-col overflow-hidden bg-black/[.84] px-4 pb-[calc(env(safe-area-inset-bottom,0px)+16px)] pt-[calc(env(safe-area-inset-top,0px)+16px)] backdrop-blur-md sm:p-6"
     >
       <div
-        className="mx-auto flex h-full w-full max-w-[1040px] flex-col"
+        className="mx-auto flex min-h-0 h-full w-full max-w-[1040px] flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="mb-3 flex items-center justify-between gap-3">
+        <div className="mb-3 flex shrink-0 items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <LayoutGrid size={16} className="text-white/80" />
             <h2 className="text-[15px] font-semibold text-white">整片画面速览</h2>
@@ -425,40 +439,45 @@ export function PlayerStoryboardOverlay({
         </div>
 
         {sb.isLargeNoFfmpeg ? (
-          <div className="flex flex-1 items-center justify-center text-center text-[13px] leading-relaxed text-white/70">
+          <div className="flex min-h-0 flex-1 items-center justify-center text-center text-[13px] leading-relaxed text-white/70">
             <div>
               <p>该片体积较大，当前服务端未检测到 ffmpeg，已暂停本地抽帧以保护播放带宽。</p>
               <p className="mt-1 text-[12px] text-white/45">安装 ffmpeg（或放入便携版 runtime/）后即可秒开 4K 整片画面速览。</p>
             </div>
           </div>
         ) : sb.frames.length === 0 ? (
-          <div className="flex flex-1 items-center justify-center text-[13px] text-white/60">
+          <div className="flex min-h-0 flex-1 items-center justify-center text-[13px] text-white/60">
             {sb.loading ? '正在生成整片缩略图…' : '暂无可用预览画面'}
           </div>
         ) : (
-          <div className="no-scrollbar grid flex-1 auto-rows-max grid-cols-2 gap-2.5 overflow-y-auto p-1 pb-4 sm:grid-cols-4 lg:grid-cols-5">
-            {sb.frames.map((f) => {
-              const active = f.index === activeIdx
-              return (
-                <button
-                  key={f.index}
-                  type="button"
-                  onClick={() => { onSelectTime(f.sec); onClose() }}
-                  className={cn(
-                    'group relative aspect-video w-full overflow-hidden rounded-xl bg-black text-left transition-transform active:scale-[.97]',
-                    active ? 'ring-2 ring-m-accent' : 'ring-1 ring-white/15 hover:ring-white/50',
-                  )}
-                >
-                  <StoryboardTileGraphic sec={f.sec} meta={sb.meta} clientUrls={sb.clientUrls} width={160} height={90} />
-                  <span className={cn(
-                    'absolute bottom-1.5 right-1.5 rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums backdrop-blur-sm',
-                    active ? 'bg-m-accent text-white' : 'bg-black/75 text-white/90',
-                  )}>
-                    {fmtTime(f.sec)}
-                  </span>
-                </button>
-              )
-            })}
+          <div
+            style={{ WebkitOverflowScrolling: 'touch' }}
+            className="no-scrollbar min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain p-1 pb-6"
+          >
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-5">
+              {sb.frames.map((f) => {
+                const active = f.index === activeIdx
+                return (
+                  <button
+                    key={f.index}
+                    type="button"
+                    onClick={() => { onSelectTime(f.sec); onClose() }}
+                    className={cn(
+                      'group relative aspect-video w-full overflow-hidden rounded-xl bg-black text-left transition-[box-shadow,transform] active:scale-[.97]',
+                      active ? 'ring-2 ring-m-accent' : 'ring-1 ring-white/15 hover:ring-white/50',
+                    )}
+                  >
+                    <StoryboardTileGraphic sec={f.sec} meta={sb.meta} clientUrls={sb.clientUrls} width={160} height={90} />
+                    <span className={cn(
+                      'absolute bottom-1.5 right-1.5 rounded px-1.5 py-0.5 text-[11px] font-semibold tabular-nums backdrop-blur-sm',
+                      active ? 'bg-m-accent text-white' : 'bg-black/75 text-white/90',
+                    )}>
+                      {fmtTime(f.sec)}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
           </div>
         )}
       </div>
