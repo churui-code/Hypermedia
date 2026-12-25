@@ -112,6 +112,7 @@ export function episodeAsMovie(m: Movie, e: Episode): Movie {
   return { ...m, id: e.id, episode: e.episode ?? undefined, season: e.season ?? undefined,
     duration: e.duration || m.duration, durationText: e.durationText, size: e.size, sizeText: e.sizeText,
     format: e.format, playable: e.playable, transcode: e.transcode, streamUrl: e.streamUrl,
+    subtitles: e.subtitles,
     episodes: undefined, parentId: m.id, desc: `${e.label} · ${m.title}` }
 }
 

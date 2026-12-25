@@ -95,7 +95,16 @@ function applyCachedMetaToMovie(movie, info) {
   if (info.resolution) movie.resolution = info.resolution;
   if (info.hasThumb) {
     movie.hasThumb = true;
-    movie.thumbUrl = `/api/thumb/${movie.id}`;
+    const ver = info.thumbVersion || mediaCache.thumbMtimeMs(movie.id) || Date.now();
+    movie.thumbUrl = `/api/thumb/${movie.id}?v=${ver}`;
+    // 若当前是合集分集，同步刷新所属合集卡片的封面地址
+    if (movie.parentId && libraryCache) {
+      const parent = libraryCache.movieById.get(movie.parentId);
+      if (parent) {
+        parent.hasThumb = true;
+        parent.thumbUrl = movie.thumbUrl;
+      }
+    }
   }
   if (info.hasPreview) {
     movie.hasPreview = true;
@@ -389,6 +398,54 @@ const PALETTE = [
   ['#3a2118', '#a86b45'], ['#1e2f3a', '#4a849c'], ['#3a1f2e', '#a8506f'],
 ];
 
+const SUBTITLE_EXTS = new Set(['srt', 'vtt', 'ass', 'ssa']);
+
+function subtitleLabelFromSuffix(rawSuffix, fallbackIdx) {
+  const s = String(rawSuffix || '').replace(/^[\s._-]+/, '').trim();
+  if (!s) return fallbackIdx === 0 ? '默认字幕' : `字幕 ${fallbackIdx + 1}`;
+  const low = s.toLowerCase();
+  if (/双语|bilingual|chs.?eng|zh.?en|中英/.test(low)) return '中英双语';
+  if (/^(chs|sc|zh-cn|zh-hans|zh|cn|gb)$|简体|简中/.test(low)) return '简体中文';
+  if (/^(cht|tc|zh-tw|zh-hk|zh-hant|big5)$|繁体|繁中/.test(low)) return '繁体中文';
+  if (/^(en|eng|english)$|英文|英语/.test(low)) return 'English';
+  if (/^(jp|ja|jpn|japanese)$|日语|日文/.test(low)) return '日本語';
+  if (/^(ko|kor|korean)$|韩语|韩文/.test(low)) return '한국어';
+  return s;
+}
+
+/** 扫描视频所在目录匹配的外挂字幕（同名 / 同名.语言后缀 / 独立片名文件夹内的所有字幕） */
+function findSubtitlesInEntries(dir, entries, videoFileName, movieId, videoCountInDir) {
+  const base = path.basename(videoFileName, path.extname(videoFileName));
+  const baseLower = base.toLowerCase();
+  const matched = [];
+  for (const e of entries) {
+    if (!e.isFile() || e.name.startsWith('.')) continue;
+    const ext = path.extname(e.name).slice(1).toLowerCase();
+    if (!SUBTITLE_EXTS.has(ext)) continue;
+    const subBase = path.basename(e.name, path.extname(e.name));
+    const subLower = subBase.toLowerCase();
+    const isExactOrPrefixed = subLower === baseLower
+      || (subLower.startsWith(baseLower) && /^[\s._\-()\[\]]/.test(subBase.slice(base.length)));
+    if (!isExactOrPrefixed && videoCountInDir !== 1) continue;
+    const suffix = isExactOrPrefixed ? subBase.slice(base.length) : subBase;
+    matched.push({
+      fileName: e.name,
+      fullPath: path.join(dir, e.name),
+      kind: ext === 'ssa' ? 'ass' : ext,
+      suffix,
+    });
+  }
+  matched.sort((a, b) => a.fileName.localeCompare(b.fileName, 'zh-CN'));
+  const subtitles = matched.map((item, idx) => ({
+    index: idx,
+    label: subtitleLabelFromSuffix(item.suffix, idx),
+    kind: item.kind,
+    url: `/api/subtitle/${encodeURIComponent(movieId)}/${idx}`,
+  }));
+  const subtitlePaths = matched.map((item) => item.fullPath);
+  return { subtitles, subtitlePaths };
+}
+
 function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
   if (depth < 0) return;
   let entries;
@@ -397,6 +454,9 @@ function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
   } catch {
     return;
   }
+  const videoCountInDir = entries.filter(
+    (e) => e.isFile() && !e.name.startsWith('.') && CONFIG.videoExts.has(path.extname(e.name).slice(1).toLowerCase()),
+  ).length;
   for (const entry of entries) {
     if (entry.name.startsWith('.')) continue;
     const full = path.join(dir, entry.name);
@@ -449,6 +509,7 @@ function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
       const id = hashId(metaKey);
       const nativePlayable = NATIVE_PLAYABLE.has(ext);
       const transcode = !nativePlayable && mediaCache.ffmpegAvailable;
+      const { subtitles, subtitlePaths } = findSubtitlesInEntries(dir, entries, entry.name, id, videoCountInDir);
       results.push({
         id,
         title,
@@ -474,6 +535,8 @@ function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
         playable: nativePlayable || transcode,
         transcode,
         streamUrl: transcode ? `/api/hls/${id}/index.m3u8` : null,
+        subtitles,
+        _subtitlePaths: subtitlePaths,
         path: full,
         addedAt: stat.mtimeMs,
         // 目录浏览用：所在根目录序号、根内相对路径、所在文件夹
@@ -550,8 +613,11 @@ function scanAllMovies() {
     const hasCachedPreview = mediaCache.hasPreviewFile(m.id);
     m.hasThumb = hasManualCover || hasCachedThumb;
     m.hasPreview = hasCachedPreview;
+    const thumbVer = hasCachedThumb ? mediaCache.thumbMtimeMs(m.id) : 0;
     // 有手动封面、已缓存或本机装有 ffmpeg 时，前端直接走服务端 /api/thumb/:id（零浏览器 4K 抽帧）
-    m.thumbUrl = (m.hasThumb || mediaCache.ffmpegAvailable) ? `/api/thumb/${m.id}` : null;
+    m.thumbUrl = (m.hasThumb || mediaCache.ffmpegAvailable)
+      ? `/api/thumb/${m.id}${thumbVer ? `?v=${thumbVer}` : ''}`
+      : null;
     // 常规影库有缓存预览或装有 ffmpeg 时，首页静音预览走轻量 720p 短片
     m.previewUrl = (m.category !== '短视频' && (hasCachedPreview || mediaCache.ffmpegAvailable))
       ? `/api/preview/${m.id}`
@@ -646,6 +712,7 @@ function groupCollections(list) {
       return {
         id: f.id, title: parsed.title, label: lab.label, season: lab.season, episode: lab.episode,
         format: f.format, playable: f.playable, transcode: f.transcode, streamUrl: f.streamUrl,
+        subtitles: f.subtitles,
         size: f.size, sizeText: f.sizeText,
         duration: f.duration, durationText: f.durationText, rel: f.rel,
       };
@@ -871,12 +938,12 @@ function serveVideo(req, res, id) {
   });
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = 1e6) {
   return new Promise((resolve, reject) => {
     let body = '';
     req.on('data', (chunk) => {
       body += chunk;
-      if (body.length > 1e6) reject(new Error('请求体过大'));
+      if (body.length > maxBytes) reject(new Error('请求体过大'));
     });
     req.on('end', () => resolve(body));
     req.on('error', reject);
@@ -957,7 +1024,7 @@ const server = http.createServer(async (req, res) => {
       const forceRefresh = url.searchParams.get('refresh') === '1';
       const snap = forceRefresh ? refreshLibraryCache() : getLibraryCache();
       return sendJson(res, {
-        movies: snap.movies.map(({ path: _p, ...m }) => m),
+        movies: snap.movies.map(({ path: _p, _subtitlePaths: _sp, ...m }) => m),
         roots: snap.roots.map((r) => ({ id: r.id, kind: r.kind, name: path.basename(r.dir) || r.dir })),
         folders: snap.folders,
         categories: snap.categories,
@@ -976,6 +1043,57 @@ const server = http.createServer(async (req, res) => {
           ffprobe: mediaCache.ffprobeAvailable,
         },
       });
+    }
+
+    // 上传当前画面作为自定义封面（POST /api/thumb/:id，无需 ffmpeg 也能生效）
+    if (p.startsWith('/api/thumb/') && req.method === 'POST') {
+      const id = decodeURIComponent(p.slice('/api/thumb/'.length));
+      const movie = getLibraryCache().movieById.get(id);
+      if (!movie || !movie.path) {
+        return sendJson(res, { error: '影片不存在' }, 404);
+      }
+      const raw = await readBody(req, 3 * 1024 * 1024);
+      const body = JSON.parse(raw || '{}');
+      const dataUrl = String(body.dataUrl || '');
+      const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+      if (!match) return sendJson(res, { error: '图片格式无效' }, 400);
+      const buf = Buffer.from(match[2], 'base64');
+      if (!buf.length || buf.length > 2 * 1024 * 1024) {
+        return sendJson(res, { error: '封面图片过大' }, 400);
+      }
+      const saved = mediaCache.saveCustomThumb(id, buf);
+      return sendJson(res, { ok: true, thumbUrl: `/api/thumb/${id}?v=${saved.version}` });
+    }
+
+    // 外挂字幕文件下发（.srt / .vtt / .ass）
+    if (p.startsWith('/api/subtitle/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const rest = p.slice('/api/subtitle/'.length);
+      const slash = rest.lastIndexOf('/');
+      if (slash <= 0) {
+        res.writeHead(400);
+        return res.end();
+      }
+      const id = decodeURIComponent(rest.slice(0, slash));
+      const idx = Number(rest.slice(slash + 1));
+      const movie = getLibraryCache().movieById.get(id);
+      const subPath = movie?._subtitlePaths?.[idx];
+      if (!subPath || !Number.isInteger(idx) || !fs.existsSync(subPath)) {
+        res.writeHead(404);
+        return res.end('字幕不存在');
+      }
+      const ext = path.extname(subPath).slice(1).toLowerCase();
+      const ct = ext === 'vtt' ? 'text/vtt; charset=utf-8' : 'text/plain; charset=utf-8';
+      const stat = fs.statSync(subPath);
+      res.writeHead(200, {
+        'Content-Type': ct,
+        'Content-Length': stat.size,
+        'Cache-Control': 'no-cache',
+      });
+      if (req.method === 'HEAD') return res.end();
+      const s = fs.createReadStream(subPath);
+      res.on('close', () => s.destroy());
+      s.on('error', () => { if (!res.writableEnded) res.end(); });
+      return s.pipe(res);
     }
 
     // 本机 SSD 静态封面图：手动封面优先，其次 .cache/thumbs/<id>.jpg，缺失时由 ffmpeg 极速按需抽帧

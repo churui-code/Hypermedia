@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
-import { isHLSProvider, MediaPlayer, MediaProvider, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance, type MediaProviderAdapter } from '@vidstack/react'
+import { Captions, isHLSProvider, MediaPlayer, MediaProvider, Track, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance, type MediaProviderAdapter } from '@vidstack/react'
 import Hls from 'hls.js'
-import { ArrowLeft, Maximize, Minimize, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from 'lucide-react'
-import type { Movie, ProgressItem } from '@/types'
+import { ArrowLeft, Camera, Captions as CaptionsIcon, Check, FastForward, Maximize, Minimize, Pause, Play, RectangleHorizontal, RotateCcw, RotateCw, Scan, Volume2, VolumeX } from 'lucide-react'
+import type { Movie, ProgressItem, SubtitleTrack } from '@/types'
+import { saveCustomThumb } from '@/lib/api'
 import { seekSecPerWidth, videoSrc } from '@/mobile/contract'
 import { cn, fmtTime } from '@/lib/utils'
 
@@ -24,6 +25,11 @@ export interface VideoPlayerProps {
   variant: PlayerVariant
   /** 内嵌模式（PC 观影页左栏舞台）：铺满父容器而非整页遮罩，Esc 不直接关闭页面 */
   embedded?: boolean
+  /** PC 剧场宽屏模式（仅 embedded 桌面端生效） */
+  theater?: boolean
+  onToggleTheater?: () => void
+  /** 用户将当前画面设为封面后回调（刷新片库封面 URL） */
+  onThumbUpdated?: () => void
   onClose?: () => void
   onEnded?: () => void
   onProgress: (id: string, position: number, duration: number, title: string, completed: boolean) => void
@@ -133,14 +139,15 @@ const ROTATED_STYLE: CSSProperties & Record<`--${string}`, string | number | und
   transform: 'rotate(90deg) translateY(-100%)', transformOrigin: 'top left', zIndex: 100,
 }
 
-export function VideoPlayer({ movie, savedProgress, variant, embedded = false, onClose, onEnded, onProgress }: VideoPlayerProps) {
+export function VideoPlayer({ movie, savedProgress, variant, embedded = false, theater = false, onToggleTheater, onThumbUpdated, onClose, onEnded, onProgress }: VideoPlayerProps) {
   const player = useRef<MediaPlayerInstance | null>(null)
   const lastReport = useRef(0)
   const resumed = useRef(false)
   const finished = useRef(false)
   const cache = useRef({ pos: 0, dur: 0 })
-  const live = useRef({ movie, onProgress, onClose, onEnded })
-  live.current = { movie, onProgress, onClose, onEnded }
+  const live = useRef({ movie, onProgress, onClose, onEnded, onToggleTheater })
+  live.current = { movie, onProgress, onClose, onEnded, onToggleTheater }
+  const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain')
 
   const [rotated, setRotated] = useState(false)
   useEffect(() => {
@@ -232,6 +239,9 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, o
       else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault()
         if (document.fullscreenElement) exitFullscreen(); else enterFullscreen()
+      } else if ((e.key === 't' || e.key === 'T') && embedded && !document.fullscreenElement && live.current.onToggleTheater) {
+        e.preventDefault()
+        live.current.onToggleTheater()
       }
     }
     window.addEventListener('keydown', onKey)
@@ -280,12 +290,31 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, o
         style={rotated ? ROTATED_STYLE : undefined}
         className="relative h-full w-full overflow-hidden bg-black"
       >
-        <MediaProvider className="h-full w-full" />
+        <MediaProvider className="h-full w-full">
+          {(movie.subtitles || []).map((sub, i) => (
+            <Track
+              key={sub.url}
+              src={sub.url}
+              kind="subtitles"
+              type={sub.kind === 'ass' ? 'ass' : sub.kind}
+              label={sub.label}
+              default={i === 0}
+            />
+          ))}
+        </MediaProvider>
+        <Captions className="vds-custom-captions pointer-events-none absolute inset-x-4 bottom-16 z-[2] flex flex-col items-center text-center" />
         <PlayerOverlay
+          movieId={movie.id}
           title={movie.title}
           meta={meta}
+          subtitles={movie.subtitles || []}
           variant={variant}
           embedded={embedded}
+          theater={theater}
+          fitMode={fitMode}
+          onToggleFit={() => setFitMode((f) => (f === 'contain' ? 'cover' : 'contain'))}
+          onToggleTheater={onToggleTheater}
+          onThumbUpdated={onThumbUpdated}
           rotated={rotated}
           onClose={onClose ? close : undefined}
           onEnterFs={enterFullscreen}
@@ -297,7 +326,22 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, o
         [data-media-player] video {
           width: 100%;
           height: 100%;
-          object-fit: contain;
+          object-fit: ${fitMode};
+        }
+        .vds-custom-captions [data-part="cue-display"] {
+          margin-top: 4px;
+        }
+        .vds-custom-captions [data-part="cue"] {
+          display: inline-block;
+          padding: 3px 10px;
+          border-radius: 6px;
+          background: rgba(0, 0, 0, 0.58);
+          color: #f8f9fb;
+          font-size: clamp(14px, 2.2vw, 22px);
+          font-weight: 500;
+          line-height: 1.4;
+          text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+          backdrop-filter: blur(4px);
         }
       `}</style>
     </div>
@@ -309,17 +353,27 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, o
    ===================================================================== */
 
 interface OverlayProps {
+  movieId: string
   title: string
   meta: string
+  subtitles: SubtitleTrack[]
   variant: PlayerVariant
   embedded: boolean
+  theater: boolean
+  fitMode: 'contain' | 'cover'
+  onToggleFit: () => void
+  onToggleTheater?: () => void
+  onThumbUpdated?: () => void
   rotated: boolean
   onClose?: () => void
   onEnterFs: () => void
   onExitFs: () => void
 }
 
-function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnterFs, onExitFs }: OverlayProps) {
+function PlayerOverlay({
+  movieId, title, meta, subtitles, variant, embedded, theater, fitMode,
+  onToggleFit, onToggleTheater, onThumbUpdated, rotated, onClose, onEnterFs, onExitFs,
+}: OverlayProps) {
   const player = useMediaPlayer()
   const remote = useMediaRemote()
   const paused = useMediaState('paused')
@@ -331,19 +385,27 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
   const bufferedEnd = useMediaState('bufferedEnd')
   const rate = useMediaState('playbackRate')
   const fullscreen = useMediaState('fullscreen')
+  const activeTextTrack = useMediaState('textTrack')
 
   const [visible, setVisible] = useState(true)
   const [speedOpen, setSpeedOpen] = useState(false)
+  const [subOpen, setSubOpen] = useState(false)
   const [scrubTime, setScrubTime] = useState<number | null>(null)
+  const [boostRate, setBoostRate] = useState<number | null>(null)
+  const [savingCover, setSavingCover] = useState(false)
   const [hint, setHint] = useState<{ dir?: 'back' | 'fwd'; text: string; sub: string; pct?: number } | null>(null)
 
   const hideTimer = useRef(0)
   const hintTimer = useRef(0)
   const speedRef = useRef<HTMLDivElement>(null)
+  const subRef = useRef<HTMLDivElement>(null)
   const lastMouse = useRef({ x: -1, y: -1 })
-  const gesture = useRef({ x: 0, y: 0, start: 0, down: false, dragging: false, lastApply: 0, lastTap: 0, tapTimer: 0 })
+  const gesture = useRef({
+    x: 0, y: 0, start: 0, down: false, dragging: false, lastApply: 0, lastTap: 0, tapTimer: 0,
+    holdTimer: 0, boosting: false, preRate: 1,
+  })
 
-  const holdOpen = paused || speedOpen || scrubTime !== null
+  const holdOpen = paused || speedOpen || subOpen || scrubTime !== null
   const hideDelay = variant === 'desktop' ? AUTO_HIDE_MS_DESKTOP : AUTO_HIDE_MS_MOBILE
 
   const clearHide = useCallback(() => window.clearTimeout(hideTimer.current), [])
@@ -368,17 +430,20 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
     window.clearTimeout(hideTimer.current)
     window.clearTimeout(hintTimer.current)
     window.clearTimeout(gesture.current.tapTimer)
+    window.clearTimeout(gesture.current.holdTimer)
   }, [])
 
-  // 点击倍速菜单外部自动收起
+  // 点击倍速或字幕菜单外部自动收起
   useEffect(() => {
-    if (!speedOpen) return
+    if (!speedOpen && !subOpen) return
     const onDown = (e: PointerEvent) => {
-      if (!speedRef.current?.contains(e.target as Node)) setSpeedOpen(false)
+      const target = e.target as Node
+      if (speedOpen && !speedRef.current?.contains(target)) setSpeedOpen(false)
+      if (subOpen && !subRef.current?.contains(target)) setSubOpen(false)
     }
     window.addEventListener('pointerdown', onDown, true)
     return () => window.removeEventListener('pointerdown', onDown, true)
-  }, [speedOpen])
+  }, [speedOpen, subOpen])
 
   const poke = useCallback(() => {
     setVisible(true)
@@ -441,12 +506,66 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
     poke()
   }
 
-  /* ---------- 画面手势：横滑相对时间拖拽 / 单击显隐控制层 / 双击 ±10s ---------- */
+  /** 截取当前 <video> 画面保存为本片自定义封面 */
+  const captureCurrentCover = async () => {
+    if (savingCover || !player?.el) return
+    const videoEl = player.el.querySelector('video')
+    if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) {
+      showHint({ text: '画面尚未就绪', sub: '请稍等加载出画面后再试' }, 1400)
+      return
+    }
+    setSavingCover(true)
+    try {
+      const vw = videoEl.videoWidth
+      const vh = videoEl.videoHeight
+      const maxW = 640
+      const scale = vw > maxW ? maxW / vw : 1
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(vw * scale))
+      canvas.height = Math.max(1, Math.round(vh * scale))
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('canvas 不可用')
+      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height)
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.85)
+      await saveCustomThumb(movieId, dataUrl)
+      showHint({ text: '已设为封面', sub: fmtTime(player.currentTime) }, 1500)
+      onThumbUpdated?.()
+    } catch {
+      showHint({ text: '设置封面失败', sub: '请稍后重试' }, 1500)
+    } finally {
+      setSavingCover(false)
+      poke()
+    }
+  }
+
+  const selectSubtitle = (targetIdx: number) => {
+    if (!player) return
+    const tracks = player.textTracks
+    for (let i = 0; i < tracks.length; i++) {
+      const tr = tracks[i]
+      if (tr) tr.mode = i === targetIdx ? 'showing' : 'disabled'
+    }
+    setSubOpen(false)
+    poke()
+  }
+
+  /* ---------- 画面手势：长按 2× 快进 / 横滑相对时间拖拽 / 单击 / 双击 ---------- */
   const onSurfaceDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const g = gesture.current
     g.x = e.clientX; g.y = e.clientY
     g.start = player?.currentTime || 0
-    g.down = true; g.dragging = false; g.lastApply = 0
+    g.down = true; g.dragging = false; g.lastApply = 0; g.boosting = false
+    window.clearTimeout(g.holdTimer)
+    if (player && !paused) {
+      g.holdTimer = window.setTimeout(() => {
+        if (!g.down || g.dragging || !player || player.paused) return
+        g.boosting = true
+        g.preRate = player.playbackRate || 1
+        const nextRate = g.preRate >= 2 ? 3 : 2
+        player.playbackRate = nextRate
+        setBoostRate(nextRate)
+      }, 380)
+    }
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
   }
 
@@ -454,6 +573,10 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
     const g = gesture.current
     if (!g.down || !player) return
     const dx = e.clientX - g.x, dy = e.clientY - g.y
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      window.clearTimeout(g.holdTimer)
+    }
+    if (g.boosting) return
     if (!g.dragging) {
       if (Math.abs(dx) < 12 || Math.abs(dy) > Math.abs(dx)) return
       g.dragging = true
@@ -476,6 +599,13 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
     const g = gesture.current
     if (!g.down) return
     g.down = false
+    window.clearTimeout(g.holdTimer)
+    if (g.boosting) {
+      g.boosting = false
+      if (player) player.playbackRate = g.preRate || 1
+      setBoostRate(null)
+      return
+    }
     if (g.dragging || !player) {
       if (player) {
         const dur = player.duration || duration || 0
@@ -487,6 +617,7 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
       return
     }
     if (speedOpen) { setSpeedOpen(false); return }
+    if (subOpen) { setSubOpen(false); return }
     const now = performance.now()
     // 桌面端鼠标交互：单击画面播放/暂停，双击画面全屏；移动端：单击显隐控制层，双击左右 ±10s
     if (variant === 'desktop' && e.pointerType === 'mouse') {
@@ -546,8 +677,16 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
         </div>
       )}
 
+      {/* 长按 2× 快进悬浮胶囊 */}
+      {boostRate !== null && (
+        <div className="pointer-events-none absolute left-1/2 top-[12%] z-[5] inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-white/15 bg-black/70 px-3.5 py-1.5 text-[13px] font-semibold text-white shadow-[0_10px_28px_rgba(0,0,0,.55)] backdrop-blur-md">
+          <FastForward size={14} className="animate-pulse text-m-accent" />
+          <span className="tabular-nums">{rateText(boostRate)}× 快进中</span>
+        </div>
+      )}
+
       {/* 快进 / 后退磨砂提示胶囊 */}
-      {hint && (
+      {hint && boostRate === null && (
         <div className="pointer-events-none absolute left-1/2 top-[15%] z-[4] min-w-[136px] -translate-x-1/2 rounded-2xl border border-white/10 bg-black/70 px-4 py-2.5 text-center shadow-[0_12px_32px_rgba(0,0,0,.55)] backdrop-blur-md">
           <div className="inline-flex items-center justify-center gap-1.5 text-[14px] font-semibold leading-tight text-white">
             {hint.dir === 'back' && <RotateCcw size={14} className="text-white/80" />}
@@ -591,11 +730,22 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
               {meta && <p className="mt-0.5 truncate text-[12px] leading-[1.35] text-white/60">{meta}</p>}
             </div>
             {variant === 'mobile' && (
-              <button type="button" onClick={() => { if (player) player.muted = !muted; poke() }}
-                aria-label={muted ? '取消静音' : '静音'}
-                className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white/90 transition-transform active:scale-90 active:bg-white/10">
-                {muted ? <VolumeX size={20} /> : <Volume2 size={20} />}
-              </button>
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  disabled={savingCover}
+                  onClick={captureCurrentCover}
+                  aria-label="将当前画面设为封面"
+                  className="inline-flex h-11 w-11 items-center justify-center rounded-full text-white/90 transition-transform active:scale-90 active:bg-white/10 disabled:opacity-50"
+                >
+                  <Camera size={19} />
+                </button>
+                <button type="button" onClick={() => { if (player) player.muted = !muted; poke() }}
+                  aria-label={muted ? '取消静音' : '静音'}
+                  className="inline-flex h-11 w-11 items-center justify-center rounded-full text-white/90 transition-transform active:scale-90 active:bg-white/10">
+                  {muted ? <VolumeX size={20} /> : <Volume2 size={20} />}
+                </button>
+              </div>
             )}
           </header>
         ) : (
@@ -739,11 +889,109 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
             </div>
 
             <div className="flex items-center gap-1">
+              {/* 外挂字幕切换（仅存在同目录字幕时显示） */}
+              {subtitles.length > 0 && (
+                <div ref={subRef} className="relative inline-flex">
+                  <button
+                    type="button"
+                    onClick={() => { setSubOpen((v) => !v); setSpeedOpen(false); poke() }}
+                    aria-haspopup="menu"
+                    aria-expanded={subOpen}
+                    aria-label="字幕"
+                    title="外挂字幕"
+                    className={cn(
+                      'inline-flex h-9 w-9 items-center justify-center rounded-full transition-colors active:scale-95',
+                      subOpen || activeTextTrack
+                        ? 'bg-white/[.18] text-white ring-1 ring-white/20'
+                        : 'text-white/85 hover:bg-white/10 hover:text-white',
+                    )}
+                  >
+                    <CaptionsIcon size={18} />
+                  </button>
+
+                  {subOpen && (
+                    <div
+                      role="menu"
+                      aria-label="选择字幕"
+                      className="absolute bottom-[calc(100%+38px)] right-0 z-[20] w-[156px] rounded-[14px] border border-white/15 bg-[#191b22]/95 p-1.5 shadow-[0_14px_36px_rgba(0,0,0,.65)] backdrop-blur-md"
+                    >
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={!activeTextTrack}
+                        onClick={() => selectSubtitle(-1)}
+                        className={cn(
+                          'flex h-9 w-full items-center justify-between rounded-[10px] px-3 text-[13px] transition-colors',
+                          !activeTextTrack ? 'bg-[#f2f3f5] font-semibold text-[#0e0f12]' : 'text-[#aeb1ba] hover:bg-white/10 hover:text-white',
+                        )}
+                      >
+                        <span>关闭字幕</span>
+                        {!activeTextTrack && <Check size={14} />}
+                      </button>
+                      {subtitles.map((sub, i) => {
+                        const active = activeTextTrack?.label === sub.label
+                        return (
+                          <button
+                            key={sub.url}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={active}
+                            onClick={() => selectSubtitle(i)}
+                            className={cn(
+                              'mt-0.5 flex h-9 w-full items-center justify-between rounded-[10px] px-3 text-[13px] transition-colors',
+                              active ? 'bg-[#f2f3f5] font-semibold text-[#0e0f12]' : 'text-[#aeb1ba] hover:bg-white/10 hover:text-white',
+                            )}
+                          >
+                            <span className="truncate">{sub.label}</span>
+                            {active && <Check size={14} className="shrink-0" />}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 将当前画面设为封面（桌面端放底栏右侧；移动端放在顶栏右上角） */}
+              {variant === 'desktop' && (
+                <button
+                  type="button"
+                  disabled={savingCover}
+                  onClick={captureCurrentCover}
+                  aria-label="将当前画面设为封面"
+                  title="将当前画面设为封面"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/10 hover:text-white active:scale-95 disabled:opacity-45"
+                >
+                  <Camera size={17} />
+                </button>
+              )}
+
+              {/* 画面比例切换：适应 / 铺满去黑边 */}
+              <button
+                type="button"
+                onClick={() => {
+                  const nextLabel = fitMode === 'contain' ? '铺满画面（去黑边）' : '适应画面'
+                  onToggleFit()
+                  showHint({ text: nextLabel, sub: '' }, 1000)
+                  poke()
+                }}
+                aria-label={fitMode === 'contain' ? '铺满画面' : '适应画面'}
+                title={fitMode === 'contain' ? '铺满画面（去黑边）' : '恢复适应画面'}
+                className={cn(
+                  'inline-flex h-9 w-9 items-center justify-center rounded-full transition-colors active:scale-95',
+                  fitMode === 'cover'
+                    ? 'bg-white/[.18] text-white ring-1 ring-white/20'
+                    : 'text-white/80 hover:bg-white/10 hover:text-white',
+                )}
+              >
+                <Scan size={17} />
+              </button>
+
               {/* 倍速菜单：永远固定在底栏右下角向上弹出 */}
               <div ref={speedRef} className="relative inline-flex">
                 <button
                   type="button"
-                  onClick={() => { setSpeedOpen((v) => !v); poke() }}
+                  onClick={() => { setSpeedOpen((v) => !v); setSubOpen(false); poke() }}
                   aria-haspopup="menu"
                   aria-expanded={speedOpen}
                   aria-label={`倍速，当前 ${rateText(rate)} 倍`}
@@ -791,6 +1039,24 @@ function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnt
                   </div>
                 )}
               </div>
+
+              {/* PC 内嵌模式：剧场宽屏切换按钮（T） */}
+              {variant === 'desktop' && embedded && !fullscreen && onToggleTheater && (
+                <button
+                  type="button"
+                  onClick={() => { onToggleTheater(); poke() }}
+                  aria-label={theater ? '退出剧场宽屏' : '剧场宽屏'}
+                  title={theater ? '退出剧场宽屏（T）' : '剧场宽屏（T）'}
+                  className={cn(
+                    'inline-flex h-9 w-9 items-center justify-center rounded-full transition-colors active:scale-95',
+                    theater
+                      ? 'bg-white/[.18] text-white ring-1 ring-white/20'
+                      : 'text-white/85 hover:bg-white/10 hover:text-white',
+                  )}
+                >
+                  <RectangleHorizontal size={18} />
+                </button>
+              )}
 
               <button
                 type="button"

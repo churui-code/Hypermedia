@@ -24,6 +24,8 @@ export interface Movie {
   transcode?: boolean
   /** 实时转流播放地址（/api/hls/:id/index.m3u8）；为空时直出 /video/:id */
   streamUrl?: string | null
+  /** 同目录自动识别的外挂字幕（.srt / .vtt / .ass） */
+  subtitles?: SubtitleTrack[]
   path?: string
   addedAt: number
   /** 封面（可选）：有则卡片/详情/播放器用图，没有用「无封面」排版方案 */
@@ -51,6 +53,13 @@ export interface Movie {
   parentId?: string | null
 }
 
+export interface SubtitleTrack {
+  index: number
+  label: string
+  kind: 'srt' | 'vtt' | 'ass'
+  url: string
+}
+
 export interface Episode {
   id: string
   title: string
@@ -62,6 +71,7 @@ export interface Episode {
   playable: boolean
   transcode?: boolean
   streamUrl?: string | null
+  subtitles?: SubtitleTrack[]
   size: number
   sizeText: string
   duration: number

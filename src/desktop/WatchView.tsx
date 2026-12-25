@@ -50,19 +50,32 @@ export interface WatchViewProps {
   onTagsChange: (m: Movie, next: string[]) => void
   onConvertMp4?: (m: Movie) => void
   onConverted?: () => void
+  onThumbUpdated?: () => void
   onProgress: (id: string, position: number, duration: number, title: string, completed: boolean) => void
 }
 
-/** PC 端影库观影页：左播 + 下方同片源相关影片网格，右侧选集（仅多集）+ 为你推荐列表 */
+const THEATER_LS_KEY = 'filmbox_pc_theater_v1'
+
+/** PC 端影库观影页：默认左播右推荐，支持一键「剧场宽屏（T）」将播放器横向铺满主舞台 */
 export function WatchView({
   movie, parentMovie, movies, progress, watchlist, tags, allTags,
   onBack, onSelectMovie, onOpenFolder, onOpenDetail, onOpenActor,
-  onToggleWatchlist, onTagsChange, onConvertMp4, onConverted, onProgress,
+  onToggleWatchlist, onTagsChange, onConvertMp4, onConverted, onThumbUpdated, onProgress,
 }: WatchViewProps) {
   const [autoNextEp, setAutoNextEp] = useState(true)
   const [addingTag, setAddingTag] = useState(false)
   const [tagDraft, setTagDraft] = useState('')
   const [recSeed, setRecSeed] = useState(0)
+  const [theater, setTheater] = useState(() => {
+    try { return localStorage.getItem(THEATER_LS_KEY) === '1' } catch { return false }
+  })
+  const toggleTheater = () => {
+    setTheater((prev) => {
+      const next = !prev
+      try { localStorage.setItem(THEATER_LS_KEY, next ? '1' : '0') } catch { /* 忽略 */ }
+      return next
+    })
+  }
   const { job: convertJob } = useConvertJob(movie.format.toLowerCase() !== 'mp4' ? movie.id : null, onConverted)
 
   const episodes = parentMovie.episodes && parentMovie.episodes.length > 1 ? parentMovie.episodes : null
@@ -214,6 +227,28 @@ export function WatchView({
   const canOpenFolder = typeof parentMovie.root === 'number' && onOpenFolder
   const currentEpLabel = epIndex >= 0 && episodes ? episodes[epIndex].label : null
 
+  const playerBox = (
+    <div
+      className={cn(
+        'relative w-full overflow-hidden rounded-2xl border border-white/[.08] bg-black shadow-[0_20px_60px_rgba(0,0,0,.55)]',
+        theater ? 'aspect-video max-h-[76vh]' : 'aspect-video',
+      )}
+    >
+      <VideoPlayer
+        key={movie.id}
+        movie={movie}
+        savedProgress={progress[movie.id]}
+        variant="desktop"
+        embedded
+        theater={theater}
+        onToggleTheater={toggleTheater}
+        onThumbUpdated={onThumbUpdated}
+        onEnded={handleEnded}
+        onProgress={onProgress}
+      />
+    </div>
+  )
+
   return (
     <div className="mx-auto max-w-[1520px] px-7 pb-14 pt-5">
       {/* 顶部轻导航：返回 + 所在片源位置 */}
@@ -261,24 +296,17 @@ export function WatchView({
         )}
       </div>
 
-      {/* 主体两栏：左播放空间 + 下方相关影片网格，右选集（仅多集）+ 为你推荐 */}
+      {/* 剧场宽屏模式：播放器全宽置顶，下方仍保持左信息/相关影片 + 右选集/推荐两栏 */}
+      {theater && <div className="mb-6">{playerBox}</div>}
+
+      {/* 主体两栏：普通模式左播+下相关/右推荐；宽屏模式左信息+下相关/右选集+推荐 */}
       <div className="flex flex-col gap-7 lg:flex-row lg:items-start">
-        {/* 左栏：播放器 + 影片信息 + 下方相关影片 */}
+        {/* 左栏：播放器（非宽屏时）+ 影片信息 + 下方相关影片 */}
         <div className="min-w-0 flex-1">
-          <div className="relative aspect-video w-full overflow-hidden rounded-2xl border border-white/[.08] bg-black shadow-[0_20px_60px_rgba(0,0,0,.55)]">
-            <VideoPlayer
-              key={movie.id}
-              movie={movie}
-              savedProgress={progress[movie.id]}
-              variant="desktop"
-              embedded
-              onEnded={handleEnded}
-              onProgress={onProgress}
-            />
-          </div>
+          {!theater && playerBox}
 
           {/* 标题与元信息 */}
-          <div className="mt-4">
+          <div className={cn(!theater && 'mt-4')}>
             <div className="flex flex-wrap items-baseline gap-2.5">
               <h1 className="text-[22px] font-semibold leading-snug tracking-tight text-m-fg">
                 {parentMovie.title}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import QRCode from 'qrcode'
 import { Check, CircleAlert, Clapperboard, Copy, Database, FolderOpen, HardDrive, LogOut, RefreshCw, Sparkles, Trash2, Wifi } from 'lucide-react'
 import type { CacheStatus, Movie, MovieResponse, ProgressMap } from '@/types'
 import { Switch } from '@/components/ui/switch'
@@ -38,6 +39,19 @@ export function SettingsView({
   const [savingDirs, setSavingDirs] = useState(false)
   const [cacheStatus, setCacheStatus] = useState<CacheStatus | null>(null)
   const [cacheBusy, setCacheBusy] = useState(false)
+  const [qrDataUrl, setQrDataUrl] = useState('')
+
+  const lanUrl = host ? `http://${host}` : ''
+  useEffect(() => {
+    if (!lanUrl) { setQrDataUrl(''); return }
+    let cancelled = false
+    QRCode.toDataURL(lanUrl, {
+      width: 240,
+      margin: 1,
+      color: { dark: '#0e0f12', light: '#ffffff' },
+    }).then((url) => { if (!cancelled) setQrDataUrl(url) }).catch(() => {})
+    return () => { cancelled = true }
+  }, [lanUrl])
 
   const refreshCacheStatus = useCallback(() => {
     fetchCacheStatus().then(setCacheStatus).catch(() => {})
@@ -251,23 +265,33 @@ export function SettingsView({
         </p>
       </section>
 
-      {/* 局域网地址 */}
+      {/* 局域网地址 + 离线扫码二维码 */}
       <section className="rounded-2xl border border-m-line bg-white/[.03] p-5">
         <h2 className="flex items-center gap-2 text-[14px] font-semibold text-m-fg">
           <Wifi size={16} className="text-m-fg-3" />局域网访问
         </h2>
-        <div className="mt-3 flex items-center justify-between gap-4 rounded-xl bg-black/25 px-4 py-3.5">
-          <div className="min-w-0">
-            <div className="truncate font-mono text-[16px] font-semibold text-m-fg">{host ? `http://${host}` : '正在获取地址…'}</div>
-            <div className="mt-0.5 text-[12px] text-m-fg-3">同一 Wi-Fi 下的手机、平板、电脑浏览器直接打开即可访问</div>
+        <div className="mt-3 flex flex-col gap-4 rounded-xl bg-black/25 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0 flex-1">
+            <div className="truncate font-mono text-[17px] font-semibold text-m-fg">{lanUrl || '正在获取地址…'}</div>
+            <div className="mt-1 text-[12px] leading-relaxed text-m-fg-3">
+              同一 Wi-Fi 下的手机或平板直接扫右侧二维码即可打开，免手动输入地址
+            </div>
+            <button
+              type="button"
+              onClick={onCopyLan}
+              className="mt-3 inline-flex h-9 items-center gap-1.5 rounded-full bg-m-btn px-4 text-[13px] font-semibold text-m-btn-fg transition-transform hover:opacity-95 active:scale-[.97]"
+            >
+              <Copy size={14} />复制地址
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onCopyLan}
-            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-m-btn px-4 text-[13px] font-semibold text-m-btn-fg transition-transform hover:opacity-95 active:scale-[.97]"
-          >
-            <Copy size={14} />复制地址
-          </button>
+          {qrDataUrl && (
+            <div className="flex shrink-0 flex-col items-center gap-1.5 self-start sm:self-center">
+              <div className="rounded-xl bg-white p-2 shadow-[0_8px_24px_rgba(0,0,0,.45)]">
+                <img src={qrDataUrl} alt="局域网扫码访问二维码" className="h-[104px] w-[104px] rounded-md" />
+              </div>
+              <span className="text-[11px] text-m-fg-3">手机扫码直连</span>
+            </div>
+          )}
         </div>
       </section>
 

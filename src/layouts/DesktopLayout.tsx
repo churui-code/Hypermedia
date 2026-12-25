@@ -358,6 +358,7 @@ export function DesktopLayout({
             onTagsChange={onTagsChange}
             onConvertMp4={setConvertTarget}
             onConverted={() => { onReload(true); onToast('已转为标准 MP4 并刷新片库') }}
+            onThumbUpdated={() => onReload(false)}
             onProgress={onProgress}
           />
         )}

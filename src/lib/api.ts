@@ -87,6 +87,17 @@ export async function fetchConvertStatus(): Promise<ConvertJob[]> {
   return data.jobs || []
 }
 
+/** 将播放器当前画面上传保存为影片自定义封面 */
+export async function saveCustomThumb(id: string, dataUrl: string): Promise<{ ok: true; thumbUrl: string }> {
+  const r = await fetch(`/api/thumb/${encodeURIComponent(id)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dataUrl }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
 /** 目录浏览：根目录列表 */
 export async function fetchRoots(): Promise<BrowseRoot[]> {
   const r = await fetch('/api/browse')

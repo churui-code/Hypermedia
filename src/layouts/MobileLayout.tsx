@@ -441,6 +441,7 @@ export function MobileLayout({
         onClose={closeTop} onDetail={actions.onDetail} onPlay={actions.onPlay} />
       <Suspense fallback={playerOpen ? createPortal(<div className="pointer-events-auto fixed inset-0 z-[70] bg-black" />, document.body) : null}>
         <MobilePlayer movie={playerOpen ? player : null} savedProgress={playerOpen && player ? progress[player.id] : undefined}
+          onThumbUpdated={() => onReload(false)}
           onClose={closeTop} onProgress={onProgress} />
       </Suspense>
       <ConfirmDialog open={confirmOpen} onOpenChange={(o) => !o && closeTop()}

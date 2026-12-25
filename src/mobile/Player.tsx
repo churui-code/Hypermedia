@@ -5,6 +5,7 @@ import { VideoPlayer } from '@/components/video-player/VideoPlayer'
 export interface MobilePlayerProps {
   movie: Movie | null
   savedProgress?: ProgressItem
+  onThumbUpdated?: () => void
   onClose: () => void
   onProgress: (id: string, position: number, duration: number, title: string, completed: boolean) => void
 }

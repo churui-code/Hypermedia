@@ -135,6 +135,9 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
   const previewPathOf = (id) => path.join(previewsDir, `${id}.mp4`);
 
   const hasThumbFile = (id) => fs.existsSync(thumbPathOf(id));
+  const thumbMtimeMs = (id) => {
+    try { return Math.round(fs.statSync(thumbPathOf(id)).mtimeMs); } catch { return 0; }
+  };
   const hasPreviewFile = (id) => fs.existsSync(previewPathOf(id));
 
   const isPlaybackBusy = () => activeStreams > 0 || (Date.now() - lastStreamEndedAt) < STREAM_COOLDOWN_MS;
@@ -206,13 +209,17 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
 
   async function ensureThumb(movie) {
     if (!movie?.path || !fs.existsSync(movie.path)) return null;
-    // 1. 优先手动封面（仅独立片目录允许 cover/poster，散片目录只匹配同名图）
+    const target = thumbPathOf(movie.id);
+    const rec = store.get(movie.id);
+    // 1. 若用户手动点击「将当前画面设为封面」，优先展示自定义封面
+    if (rec?.thumbStatus === 'custom' && fs.existsSync(target)) return target;
+
+    // 2. 其次查找目录内用户手动放的封面图
     const allowFolderNames = (movie.dir || '').includes('/');
     const manual = findManualCover(movie.path, allowFolderNames);
     if (manual) return manual;
 
-    // 2. 命中本机 SSD 缓存
-    const target = thumbPathOf(movie.id);
+    // 3. 命中本机 SSD 缓存
     if (fs.existsSync(target)) return target;
     if (!ffmpeg.available) return null;
 
@@ -436,6 +443,18 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
     return { count, bytes };
   }
 
+  /** 将播放器截下的当前画面保存为本机 SSD 自定义封面 */
+  function saveCustomThumb(id, buffer) {
+    const target = thumbPathOf(id);
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp.jpg`;
+    fs.writeFileSync(tmp, buffer);
+    fs.renameSync(tmp, target);
+    store.updateThumbStatus(id, 'custom');
+    const ver = thumbMtimeMs(id) || Date.now();
+    onMetadataUpdated?.(id, { hasThumb: true, thumbVersion: ver });
+    return { path: target, version: ver };
+  }
+
   return {
     ffmpegBin: ffmpeg.bin,
     ffprobeBin: ffprobe.bin,
@@ -445,7 +464,9 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
     ffprobeVersion: ffprobe.version,
     cacheDir,
     hasThumbFile,
+    thumbMtimeMs,
     hasPreviewFile,
+    saveCustomThumb,
     beginStream() {
       activeStreams++;
     },
