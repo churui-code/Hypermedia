@@ -20,6 +20,10 @@ export interface Movie {
   desc: string
   demo: boolean
   playable: boolean
+  /** 非浏览器原生格式（如 AVI / MKV），服务端装有 ffmpeg 时通过 HLS 实时转流播放 */
+  transcode?: boolean
+  /** 实时转流播放地址（/api/hls/:id/index.m3u8）；为空时直出 /video/:id */
+  streamUrl?: string | null
   path?: string
   addedAt: number
   /** 封面（可选）：有则卡片/详情/播放器用图，没有用「无封面」排版方案 */
@@ -56,6 +60,8 @@ export interface Episode {
   episode?: number | null
   format: string
   playable: boolean
+  transcode?: boolean
+  streamUrl?: string | null
   size: number
   sizeText: string
   duration: number
@@ -115,6 +121,17 @@ export interface CacheStatus {
   queueLength: number
   activeStreams: number
   warming: boolean
+}
+
+export interface ConvertJob {
+  id: string
+  title: string
+  format: string
+  status: 'queued' | 'running' | 'done' | 'error'
+  pct: number
+  error?: string
+  replaceOriginal: boolean
+  updatedAt: number
 }
 
 export interface ProgressItem {

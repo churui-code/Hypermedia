@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
-import { MediaPlayer, MediaProvider, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance } from '@vidstack/react'
+import { isHLSProvider, MediaPlayer, MediaProvider, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance, type MediaProviderAdapter } from '@vidstack/react'
+import Hls from 'hls.js'
 import { ArrowLeft, Maximize, Minimize, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from 'lucide-react'
 import type { Movie, ProgressItem } from '@/types'
 import { seekSecPerWidth, videoSrc } from '@/mobile/contract'
@@ -243,17 +244,35 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, o
     validMeta(movie.resolution),
   ].filter(Boolean).join(' · ')
 
+  const onProviderChange = useCallback((provider: MediaProviderAdapter | null) => {
+    // 为 HLS 实时转流（AVI / MKV 等）绑定离线打包的 hls.js，局域网无外网也能稳定播放与拖动
+    if (isHLSProvider(provider)) {
+      provider.library = Hls
+      provider.config = {
+        maxBufferLength: 20,
+        maxMaxBufferLength: 40,
+        backBufferLength: 20,
+        startFragPrefetch: true,
+      }
+    }
+    resume()
+  }, [resume])
+
+  const playerSrc = movie.streamUrl
+    ? { src: movie.streamUrl, type: 'application/x-mpegurl' as const }
+    : videoSrc(movie)
+
   return (
     <div className={cn('bg-black text-[#f2f3f5]', embedded ? 'relative h-full w-full overflow-hidden' : 'pointer-events-auto fixed inset-0 z-[70]')}>
       <MediaPlayer
         ref={player}
-        src={videoSrc(movie)}
+        src={playerSrc}
         title={movie.title}
         autoPlay
         playsInline
         streamType="on-demand"
         fullscreenOrientation="landscape"
-        onProviderChange={resume}
+        onProviderChange={onProviderChange}
         onCanPlay={resume}
         onTimeUpdate={onTime}
         onPause={report}

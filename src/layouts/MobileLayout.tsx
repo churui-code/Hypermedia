@@ -16,6 +16,7 @@ import { SearchScreen, type SearchScope } from '@/mobile/SearchScreen'
 import { MineScreen } from '@/mobile/MineScreen'
 import { BrowseScreen } from '@/mobile/BrowseScreen'
 import { ConfirmDialog } from '@/mobile/ConfirmDialog'
+import { ConvertMp4Dialog } from '@/components/ConvertMp4Action'
 
 // 短视频流（Swiper）和播放器（Vidstack）体积大，按需加载
 const ClipsFeed = lazy(() => import('@/mobile/ClipsFeed').then((m) => ({ default: m.ClipsFeed })))
@@ -164,6 +165,7 @@ export function MobileLayout({
   const [deckGen, setDeckGen] = useState(0)
   const [detail, setDetail] = useState<Movie | null>(null)
   const [player, setPlayer] = useState<Movie | null>(null)
+  const [convertTarget, setConvertTarget] = useState<Movie | null>(null)
   const [confirm, setConfirm] = useState<Confirm | null>(null)
   const [clipsAutonext, setClipsAutonext] = useState(() => loadClipsAutonext())
   const [cardPreview, setCardPreview] = useState(() => loadCardPreview())
@@ -424,9 +426,17 @@ export function MobileLayout({
       {/* 浮层：详情（底部升起）/ 全屏抽卡 / 播放器 / 确认框，都对应一层历史 */}
       <DetailSheet movie={detailMovie} progress={detailMovie ? progress[detailMovie.id] : undefined} progressMap={progress} movies={movies}
         tags={detailMovie ? tags[detailMovie.id] || [] : []} allTags={everyTag} onTagsChange={onTagsChange}
+        onConvertMp4={setConvertTarget}
+        onConverted={() => { onReload(true); onToast('已转为标准 MP4 并刷新片库') }}
         locked={playerOpen}
         inWatchlist={detailMovie ? watchlist.includes(detailMovie.id) : false}
         onClose={closeTop} {...actions} />
+      <ConvertMp4Dialog
+        movie={convertTarget}
+        ffmpegAvailable={!!data?.capabilities?.ffmpeg}
+        onClose={() => setConvertTarget(null)}
+        onStarted={(job) => onToast(`已开始转换「${job.title}」为标准 MP4`)}
+      />
       <PickOverlay open={pickOpen} movies={movies} progress={progress} cat={pickCat} tags={tags} locked={playerOpen} preview={cardPreview && !detailOpen && !playerOpen}
         onClose={closeTop} onDetail={actions.onDetail} onPlay={actions.onPlay} />
       <Suspense fallback={playerOpen ? createPortal(<div className="pointer-events-auto fixed inset-0 z-[70] bg-black" />, document.body) : null}>

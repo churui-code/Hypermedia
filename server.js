@@ -23,6 +23,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createMediaStore } from './server/store.js';
 import { createMediaCache, findManualCover } from './server/media-cache.js';
+import { createTranscoder } from './server/transcoder.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // 优先托管 React 构建产物 dist/；未构建时回退到旧版 public/
@@ -112,6 +113,34 @@ const mediaCache = createMediaCache({
     if (!libraryCache) return;
     const target = libraryCache.movieById.get(id);
     if (target) applyCachedMetaToMovie(target, info);
+  },
+});
+
+const transcoder = createTranscoder({
+  cacheDir: CONFIG.cacheDir,
+  mediaCache,
+  store: mediaStore,
+  onConvertDone(job, targetPath) {
+    try {
+      if (job.replaceOriginal) {
+        const rootObj = libraryRoots().find((r) => r.id === job.root);
+        if (rootObj) {
+          const newRel = path.relative(rootObj.dir, targetPath).split(path.sep).join('/');
+          const newId = hashId(newRel);
+          if (newId !== job.id) {
+            const all = readProgress();
+            if (all[job.id]) {
+              all[newId] = { ...all[job.id], title: path.basename(newRel, path.extname(newRel)) };
+              delete all[job.id];
+              writeProgress(all);
+            }
+            mediaStore.migrateUserStateIds([[job.id, newId]]);
+            mediaCache.migrateCache(job.id, newId);
+          }
+        }
+      }
+    } catch { /* 忽略迁移细节错误 */ }
+    refreshLibraryCache({ warmup: false });
   },
 });
 
@@ -418,6 +447,8 @@ function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
       const author = isShortRoot && parts.length >= 3 ? parts[1] : null;
       // 统一以 POSIX 相对路径算 id，确保 Windows 与 macOS/Linux 上扫盘与目录浏览的 id 完全一致
       const id = hashId(metaKey);
+      const nativePlayable = NATIVE_PLAYABLE.has(ext);
+      const transcode = !nativePlayable && mediaCache.ffmpegAvailable;
       results.push({
         id,
         title,
@@ -440,7 +471,9 @@ function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
         colors: palette,
         desc,
         demo: false,
-        playable: NATIVE_PLAYABLE.has(ext),
+        playable: nativePlayable || transcode,
+        transcode,
+        streamUrl: transcode ? `/api/hls/${id}/index.m3u8` : null,
         path: full,
         addedAt: stat.mtimeMs,
         // 目录浏览用：所在根目录序号、根内相对路径、所在文件夹
@@ -612,7 +645,8 @@ function groupCollections(list) {
       const lab = episodeLabel(parsed.title);
       return {
         id: f.id, title: parsed.title, label: lab.label, season: lab.season, episode: lab.episode,
-        format: f.format, playable: f.playable, size: f.size, sizeText: f.sizeText,
+        format: f.format, playable: f.playable, transcode: f.transcode, streamUrl: f.streamUrl,
+        size: f.size, sizeText: f.sizeText,
         duration: f.duration, durationText: f.durationText, rel: f.rel,
       };
     });
@@ -640,6 +674,8 @@ function groupCollections(list) {
       desc: `共 ${files.length} 集`,
       demo: false,
       playable: anyPlayable,
+      transcode: files.some((f) => f.transcode),
+      streamUrl: null,
       path: anyPlayable ? (files.find((f) => f.playable) || first).path : null,
       addedAt: Math.max(...files.map((f) => f.addedAt)),
       root: first.root,
@@ -992,6 +1028,67 @@ const server = http.createServer(async (req, res) => {
         cacheControl: 'public, max-age=604800',
         trackPlayback: false,
       });
+    }
+
+    // HLS 实时转流播放：支持 AVI / MKV / WMV / RMVB / FLV / TS / MOV 直接在线播与任意拖动
+    if (p.startsWith('/api/hls/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const rest = p.slice('/api/hls/'.length);
+      const slash = rest.indexOf('/');
+      if (slash <= 0) {
+        res.writeHead(400);
+        return res.end();
+      }
+      const id = decodeURIComponent(rest.slice(0, slash));
+      const item = decodeURIComponent(rest.slice(slash + 1));
+      const movie = getLibraryCache().movieById.get(id);
+      if (!movie || !movie.path) {
+        res.writeHead(404);
+        return res.end('影片不存在');
+      }
+      if (item === 'index.m3u8') {
+        const m3u8 = await transcoder.getPlaylist(movie);
+        if (!m3u8) {
+          res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('服务端未检测到 ffmpeg，无法实时转流');
+        }
+        const buf = Buffer.from(m3u8, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-store',
+        });
+        return req.method === 'HEAD' ? res.end() : res.end(buf);
+      }
+      const segFile = await transcoder.getSegment(movie, item);
+      if (!segFile || !fs.existsSync(segFile)) {
+        res.writeHead(404);
+        return res.end();
+      }
+      const stat = fs.statSync(segFile);
+      res.writeHead(200, {
+        'Content-Type': 'video/mp2t',
+        'Content-Length': stat.size,
+        'Cache-Control': 'public, max-age=3600',
+      });
+      if (req.method === 'HEAD') return res.end();
+      const s = fs.createReadStream(segFile);
+      res.on('close', () => s.destroy());
+      s.on('error', () => { if (!res.writableEnded) res.end(); });
+      return s.pipe(res);
+    }
+
+    // 一键「转为标准 MP4」后台转码任务与进度查询
+    if (p === '/api/convert/status' && req.method === 'GET') {
+      return sendJson(res, { jobs: transcoder.listConvertJobs() });
+    }
+
+    if (p === '/api/convert' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const movie = getLibraryCache().movieById.get(String(body.id || ''));
+      if (!movie || !movie.path) return sendJson(res, { error: '找不到指定影片' }, 404);
+      const out = transcoder.enqueueConvert(movie, { replaceOriginal: Boolean(body.replaceOriginal) });
+      if (out.error) return sendJson(res, { error: out.error }, 400);
+      return sendJson(res, { ok: true, job: out.job });
     }
 
     // 索引与缓存状态 / 预热 / 清理

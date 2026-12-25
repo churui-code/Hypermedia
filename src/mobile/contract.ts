@@ -29,7 +29,8 @@ export interface MobileActions {
 
 /* ---------- 判断与格式化 ---------- */
 export function isClip(m: Movie): boolean { return m.category === '短视频' }
-export function isPlayable(m: Movie): boolean { return m.playable && m.format.toLowerCase() !== 'mkv' }
+/** 是否可直接播放：服务端原生格式始终为 true；装有 ffmpeg 时 AVI/MKV 等通过实时转流也为 true */
+export function isPlayable(m: Movie): boolean { return Boolean(m.playable) }
 
 export function hasProgress(p: ProgressItem | undefined, duration?: number): boolean {
   if (!p) return false
@@ -73,7 +74,7 @@ export function metaParts(m: Movie, parts: Array<'year' | 'duration' | 'resoluti
   }
   return out
 }
-export function videoSrc(m: Movie): string { return `/video/${encodeURIComponent(m.id)}` }
+export function videoSrc(m: Movie): string { return m.streamUrl || `/video/${encodeURIComponent(m.id)}` }
 /** 画面上横滑一屏对应的秒数（相对时间拖拽）：随片长自适应，片长 ÷ 15，夹在 60 秒到 3 分钟之间 */
 export function seekSecPerWidth(duration: number): number {
   if (!duration || !isFinite(duration)) return 60
@@ -109,7 +110,8 @@ export function episodeToPlay(m: Movie, progress: ProgressMap): Episode | undefi
 /** 分集包装成可播放的影片对象（id 用分集自己的，进度按集记） */
 export function episodeAsMovie(m: Movie, e: Episode): Movie {
   return { ...m, id: e.id, episode: e.episode ?? undefined, season: e.season ?? undefined,
-    duration: e.duration || m.duration, durationText: e.durationText, size: e.size, sizeText: e.sizeText, format: e.format, playable: e.playable,
+    duration: e.duration || m.duration, durationText: e.durationText, size: e.size, sizeText: e.sizeText,
+    format: e.format, playable: e.playable, transcode: e.transcode, streamUrl: e.streamUrl,
     episodes: undefined, parentId: m.id, desc: `${e.label} · ${m.title}` }
 }
 

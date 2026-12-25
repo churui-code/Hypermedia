@@ -4,6 +4,7 @@ import type { Episode, Movie, ProgressItem, ProgressMap } from '@/types'
 import { cn } from '@/lib/utils'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Cover } from '@/components/Cover'
+import { ConvertMp4Button, useConvertJob } from '@/components/ConvertMp4Action'
 import { PreviewVideo, previewStart, useInView } from '@/mobile/PreviewVideo'
 import {
   episodeAsMovie, hasProgress, isPlayable, metaParts, progressPct, resumeText, seriesKey, seriesOf, workProgress,
@@ -24,6 +25,8 @@ export interface DetailSheetProps {
   onDetail?: (m: Movie) => void
   onToggleWatchlist?: (m: Movie) => void
   onTagsChange?: (m: Movie, next: string[]) => void
+  onConvertMp4?: (m: Movie) => void
+  onConverted?: () => void
 }
 
 const HERO_SHADE = 'linear-gradient(180deg, rgba(23,24,28,0.12) 0%, rgba(23,24,28,0.55) 68%, #17181c 98%)'
@@ -31,7 +34,7 @@ const HERO_SHADE = 'linear-gradient(180deg, rgba(23,24,28,0.12) 0%, rgba(23,24,2
 /** 桌面端影片详情弹窗：真实关键帧头图 + 续播/片单 + 分集进度 + 手动标签 + 来源/同系列 */
 export function DetailSheet({
   movie, movies = [], progressMap = {}, inWatchlist = false, tags = [], allTags = [], locked = false,
-  onClose, onPlay, onActor, onDetail, onToggleWatchlist, onTagsChange,
+  onClose, onPlay, onActor, onDetail, onToggleWatchlist, onTagsChange, onConvertMp4, onConverted,
 }: DetailSheetProps) {
   return (
     <Dialog open={!!movie} onOpenChange={(o) => !o && onClose()}>
@@ -55,6 +58,8 @@ export function DetailSheet({
             onDetail={onDetail}
             onToggleWatchlist={onToggleWatchlist}
             onTagsChange={onTagsChange}
+            onConvertMp4={onConvertMp4}
+            onConverted={onConverted}
           />
         )}
       </DialogContent>
@@ -63,15 +68,21 @@ export function DetailSheet({
 }
 
 function DetailBody({
-  movie: m, movies, progressMap, inWatchlist, tags, allTags, onClose, onPlay, onActor, onDetail, onToggleWatchlist, onTagsChange,
+  movie: m, movies, progressMap, inWatchlist, tags, allTags, onClose, onPlay, onActor, onDetail, onToggleWatchlist, onTagsChange, onConvertMp4, onConverted,
 }: Required<Pick<DetailSheetProps, 'movies' | 'progressMap' | 'inWatchlist' | 'tags' | 'allTags' | 'onClose' | 'onPlay' | 'onActor'>> & {
   movie: Movie
   onDetail?: (m: Movie) => void
   onToggleWatchlist?: (m: Movie) => void
   onTagsChange?: (m: Movie, next: string[]) => void
+  onConvertMp4?: (m: Movie) => void
+  onConverted?: () => void
 }) {
   const episodes = m.episodes || []
   const playable = isPlayable(m) || episodes.some((e) => e.playable)
+  const { job: convertJob } = useConvertJob(
+    !episodes.length && m.format.toLowerCase() !== 'mp4' ? m.id : null,
+    onConverted,
+  )
   const wp = workProgress(m, progressMap)
   const heroAt = wp ? wp.position : previewStart(m) * (m.duration || 0)
   const heroTarget = episodes.length
@@ -151,19 +162,28 @@ function DetailBody({
                 'inline-flex h-11 items-center gap-2 rounded-full px-4 text-[14px] font-medium transition-colors',
                 inWatchlist
                   ? 'bg-white/15 text-m-fg ring-1 ring-white/25'
-                  : 'bg-m-glass text-m-fg-2 ring-1 ring-white/10 hover:bg-white/12 hover:text-m-fg',
+                  : 'bg-m-glass text-m-fg-2 ring-1 ring-white/10 hover:bg-white/[.12] hover:text-m-fg',
               )}
             >
               {inWatchlist ? <BookmarkCheck size={17} /> : <Bookmark size={17} />}
               {inWatchlist ? '已在片单' : '加入片单'}
             </button>
           )}
+
+          {onConvertMp4 && !episodes.length && (
+            <ConvertMp4Button
+              format={m.format}
+              job={convertJob}
+              onClick={() => onConvertMp4(m)}
+              className="h-11 px-4 text-[14px]"
+            />
+          )}
         </div>
 
         {!playable && (
           <p className="mt-3 flex items-center gap-2 rounded-xl bg-white/[.04] px-3.5 py-2.5 text-[13px] text-m-fg-2">
             <TriangleAlert size={15} className="shrink-0 text-m-fg-2" />
-            <span>{m.format.toUpperCase()} 格式浏览器无法直接播放，需先转成 MP4。</span>
+            <span>{m.format.toUpperCase()} 格式浏览器无法直接播放；在服务端安装 ffmpeg 后可直接在线播，或点击「转为标准 MP4」。</span>
           </p>
         )}
 

@@ -11,6 +11,7 @@ import {
 import { PreviewVideo, previewStart, useInView } from '@/mobile/PreviewVideo'
 import { VideoPlayer } from '@/components/video-player/VideoPlayer'
 import { VideoTile } from '@/desktop/ui'
+import { ConvertMp4Button, useConvertJob } from '@/components/ConvertMp4Action'
 import type { TagMap } from '@/lib/local'
 
 function validMeta(v: string | number | null | undefined): string | null {
@@ -47,6 +48,8 @@ export interface WatchViewProps {
   onOpenActor: (keyword: string) => void
   onToggleWatchlist: (m: Movie) => void
   onTagsChange: (m: Movie, next: string[]) => void
+  onConvertMp4?: (m: Movie) => void
+  onConverted?: () => void
   onProgress: (id: string, position: number, duration: number, title: string, completed: boolean) => void
 }
 
@@ -54,12 +57,13 @@ export interface WatchViewProps {
 export function WatchView({
   movie, parentMovie, movies, progress, watchlist, tags, allTags,
   onBack, onSelectMovie, onOpenFolder, onOpenDetail, onOpenActor,
-  onToggleWatchlist, onTagsChange, onProgress,
+  onToggleWatchlist, onTagsChange, onConvertMp4, onConverted, onProgress,
 }: WatchViewProps) {
   const [autoNextEp, setAutoNextEp] = useState(true)
   const [addingTag, setAddingTag] = useState(false)
   const [tagDraft, setTagDraft] = useState('')
   const [recSeed, setRecSeed] = useState(0)
+  const { job: convertJob } = useConvertJob(movie.format.toLowerCase() !== 'mp4' ? movie.id : null, onConverted)
 
   const episodes = parentMovie.episodes && parentMovie.episodes.length > 1 ? parentMovie.episodes : null
   const epIndex = episodes ? episodes.findIndex((e) => e.id === movie.id) : -1
@@ -284,6 +288,11 @@ export function WatchView({
                   {currentEpLabel}
                 </span>
               )}
+              {movie.transcode && (
+                <span className="inline-flex items-center rounded-full bg-white/[.07] px-2.5 py-0.5 text-[11px] font-medium text-m-fg-3 ring-1 ring-white/10">
+                  {movie.format.toUpperCase()} 实时转流
+                </span>
+              )}
             </div>
 
             {metaParts.length > 0 && (
@@ -325,6 +334,14 @@ export function WatchView({
               >
                 <Info size={15} />影片详情
               </button>
+
+              {onConvertMp4 && (
+                <ConvertMp4Button
+                  format={movie.format}
+                  job={convertJob}
+                  onClick={() => onConvertMp4(movie)}
+                />
+              )}
             </div>
 
             {/* 我的标签（观影时可随手打标，同时驱动右侧按标签推荐） */}

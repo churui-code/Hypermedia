@@ -7,6 +7,7 @@ import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/compone
 import { episodeAsMovie, hasProgress, isPlayable, metaParts, progressPct, resumeText, seriesKey, seriesOf, workProgress, type MobileActions } from './contract'
 import { HRow, IconButton, Meta, Pill, TextButton } from './ui'
 import { PreviewVideo, previewStart, useInView } from './PreviewVideo'
+import { ConvertMp4Button, useConvertJob } from '@/components/ConvertMp4Action'
 
 export type DetailSheetProps = {
   movie: Movie | null
@@ -18,6 +19,8 @@ export type DetailSheetProps = {
   tags: string[]
   allTags: string[]
   onTagsChange: (m: Movie, tags: string[]) => void
+  onConvertMp4?: (m: Movie) => void
+  onConverted?: () => void
   /** 片库。传入后「同系列」能翻看其他几部；不传只显示一行系列信息 */
   movies?: Movie[]
   /** 播放器盖在上面时为 true：此时点外面不算「点到浮层外」，否则播放器上的任何点击都会把详情关掉 */
@@ -28,7 +31,7 @@ export type DetailSheetProps = {
 } & Pick<MobileActions, 'onPlay' | 'onToggleWatchlist' | 'onSearch'>
 
 type Snapshot = Pick<DetailSheetProps, 'inWatchlist' | 'progress' | 'tags'> & { movie: Movie }
-type BodyProps = Snapshot & Pick<DetailSheetProps, 'progressMap' | 'allTags' | 'onTagsChange' | 'movies' | 'onDetail' | 'onClose' | 'onPlay' | 'onToggleWatchlist' | 'onSearch'>
+type BodyProps = Snapshot & Pick<DetailSheetProps, 'progressMap' | 'allTags' | 'onTagsChange' | 'onConvertMp4' | 'onConverted' | 'movies' | 'onDetail' | 'onClose' | 'onPlay' | 'onToggleWatchlist' | 'onSearch'>
 
 /** 头图底部压暗，让片名区能压在画面上 */
 const HERO_SHADE = 'linear-gradient(180deg,rgba(23,24,28,0) 34%,rgba(23,24,28,.72) 80%,#17181c 95%)'
@@ -60,9 +63,13 @@ export function DetailSheet({ movie, inWatchlist, progress, tags, locked = false
   )
 }
 
-function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags, onTagsChange, movies, onDetail, onClose, onPlay, onToggleWatchlist, onSearch }: BodyProps) {
+function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags, onTagsChange, onConvertMp4, onConverted, movies, onDetail, onClose, onPlay, onToggleWatchlist, onSearch }: BodyProps) {
   const playable = isPlayable(m) || !!m.episodes?.some((e) => e.playable)
   const episodes = m.episodes || []
+  const { job: convertJob } = useConvertJob(
+    !episodes.length && m.format.toLowerCase() !== 'mp4' ? m.id : null,
+    onConverted,
+  )
   const wp: (ProgressItem & { episodeId?: string }) | undefined = progressMap ? workProgress(m, progressMap) : progress
   const resume = !!wp
   // 头图：真实影片的帧——有进度取进度那一帧，没有取预览起点
@@ -113,8 +120,18 @@ function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags
         {!playable && (
           <p className="mt-3 flex items-start gap-2 text-[13px] leading-[1.5] tracking-[.01em] text-m-fg-2">
             <TriangleAlert size={16} className="mt-px shrink-0" aria-hidden />
-            <span>{m.format.toLowerCase() === 'mkv' ? 'MKV' : m.format.toUpperCase()} 格式浏览器无法直接播放，需要先转成 MP4。</span>
+            <span>{m.format.toUpperCase()} 格式浏览器无法直接播放；在服务端安装 ffmpeg 后可直接在线播，或转为标准 MP4。</span>
           </p>
+        )}
+        {onConvertMp4 && !episodes.length && m.format.toLowerCase() !== 'mp4' && (
+          <div className="mt-3">
+            <ConvertMp4Button
+              format={m.format}
+              job={convertJob}
+              onClick={() => onConvertMp4(m)}
+              className="h-10 w-full justify-center"
+            />
+          </div>
         )}
 
         {/* 分集：合集 / 多集，左边关键帧，右边文件名 + 来源 · 大小 + 进度 */}

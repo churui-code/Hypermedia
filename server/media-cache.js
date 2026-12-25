@@ -437,6 +437,8 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
   }
 
   return {
+    ffmpegBin: ffmpeg.bin,
+    ffprobeBin: ffprobe.bin,
     ffmpegAvailable: ffmpeg.available,
     ffprobeAvailable: ffprobe.available,
     ffmpegVersion: ffmpeg.version,

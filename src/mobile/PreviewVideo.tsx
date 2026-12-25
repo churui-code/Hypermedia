@@ -170,7 +170,8 @@ export function PreviewVideo({ movie, mode, startAt = 0, at = 0, active, kind = 
   const useServerThumb = mode === 'frame' && active && !!movie.thumbUrl && !serverThumbFailed
   const useServerPreview = mode === 'clip' && active && !!movie.previewUrl && !serverPreviewFailed
 
-  const canBrowserExtract = active && movie.playable && movie.format.toLowerCase() !== 'mkv'
+  // 仅浏览器原生格式（非 HLS 转流）才走离屏 <video> 抽帧；非原生格式装有 ffmpeg 时走服务端封面/短片
+  const canBrowserExtract = active && movie.playable && !movie.transcode && movie.format.toLowerCase() !== 'mkv'
   const canClipPlay = active && (useServerPreview || canBrowserExtract)
   const frameKey = `${movie.id}@${Math.round(at)}`
   const [frameUrl, setFrameUrl] = useState<string | null>(() => (mode === 'frame' ? frameCache.get(frameKey) || null : null))

@@ -1,4 +1,4 @@
-import type { MovieResponse, ProgressMap, ProgressItem, BrowseRoot, BrowseResponse, CacheStatus } from '@/types'
+import type { MovieResponse, ProgressMap, ProgressItem, BrowseRoot, BrowseResponse, CacheStatus, ConvertJob } from '@/types'
 
 const LS_KEY = 'filmbox_progress_v1'
 
@@ -66,6 +66,25 @@ export async function clearMediaCache(): Promise<{ ok: true; status: CacheStatus
   const r = await fetch('/api/cache/clear', { method: 'POST' })
   if (!r.ok) return parseError(r)
   return r.json()
+}
+
+/* ---------- 一键转为标准 MP4 ---------- */
+
+export async function startConvertToMp4(id: string, replaceOriginal = false): Promise<{ ok: true; job: ConvertJob }> {
+  const r = await fetch('/api/convert', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id, replaceOriginal }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function fetchConvertStatus(): Promise<ConvertJob[]> {
+  const r = await fetch('/api/convert/status')
+  if (!r.ok) return parseError(r)
+  const data = await r.json()
+  return data.jobs || []
 }
 
 /** 目录浏览：根目录列表 */

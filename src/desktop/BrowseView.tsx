@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import {
   ArrowLeft, Check, ChevronRight, Clapperboard, Film, Folder, FolderInput, FolderOpen, FolderPlus,
-  LayoutGrid, List, Lock, MoreHorizontal, Pencil, Play, Search, Trash2, X,
+  LayoutGrid, List, Lock, MoreHorizontal, Pencil, Play, RefreshCw, Search, Trash2, X,
 } from 'lucide-react'
 import type { BrowseEntry, BrowseResponse, BrowseRoot, Movie, ProgressMap } from '@/types'
 import { ApiError, deleteFsItem, fetchBrowse, moveFsItem } from '@/lib/api'
@@ -28,6 +28,7 @@ export interface BrowseViewProps {
   onPlay: (m: Movie) => void
   onToggleWatchlist: (m: Movie) => void
   onOpenShorts: () => void
+  onConvertMp4?: (m: Movie) => void
   onLibraryChanged: () => void
   onToast: (msg: string) => void
 }
@@ -59,7 +60,7 @@ interface MarqueeRect {
 
 export function BrowseView({
   root, path, roots, folders, movies, progress, watchlist,
-  onNavigate, onBack, onDetail, onPlay, onToggleWatchlist, onOpenShorts, onLibraryChanged, onToast,
+  onNavigate, onBack, onDetail, onPlay, onToggleWatchlist, onOpenShorts, onConvertMp4, onLibraryChanged, onToast,
 }: BrowseViewProps) {
   const cacheKey = root === null ? '' : `${root}:${path}`
   const [data, setData] = useState<BrowseResponse | null>(() => (cacheKey ? dirCache.get(cacheKey) || null : null))
@@ -782,6 +783,18 @@ export function BrowseView({
                 label="移动到…"
                 onClick={() => startMove([ctxMenu.target])}
               />
+              {onConvertMp4 && ctxMenu.target.kind === 'video' && ctxMenu.movie && ctxMenu.movie.format.toLowerCase() !== 'mp4' && (
+                <CtxItem
+                  icon={<RefreshCw size={15} />}
+                  label="转为标准 MP4"
+                  onClick={() => {
+                    const m = ctxMenu.movie
+                    setCtxMenu(null)
+                    clearSelection()
+                    if (m) onConvertMp4(m)
+                  }}
+                />
+              )}
               <div className="my-1 h-px bg-m-line" />
               <CtxItem
                 icon={<Trash2 size={15} />}

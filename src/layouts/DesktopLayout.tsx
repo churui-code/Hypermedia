@@ -12,6 +12,7 @@ import {
 } from '@/mobile/contract'
 import { ConfirmDialog } from '@/mobile/ConfirmDialog'
 import { DetailSheet } from '@/components/DetailSheet'
+import { ConvertMp4Dialog } from '@/components/ConvertMp4Action'
 import { Sidebar, type DesktopNavKey } from '@/desktop/Sidebar'
 import { HomeView } from '@/desktop/HomeView'
 import { BrowseView } from '@/desktop/BrowseView'
@@ -60,6 +61,7 @@ export function DesktopLayout({
   const [clipsAutonext, setClipsAutonext] = useState(() => loadClipsAutonext())
   const [detail, setDetail] = useState<Movie | null>(null)
   const [watching, setWatching] = useState<Movie | null>(null)
+  const [convertTarget, setConvertTarget] = useState<Movie | null>(null)
   const [confirm, setConfirm] = useState<Confirm | null>(null)
   const prevNavRef = useRef<DesktopNavKey>('home')
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -277,6 +279,7 @@ export function DesktopLayout({
             onPlay={openPlay}
             onToggleWatchlist={onToggleWatchlist}
             onOpenShorts={() => handleNav('shorts')}
+            onConvertMp4={setConvertTarget}
             onLibraryChanged={onReload}
             onToast={onToast}
           />
@@ -353,6 +356,8 @@ export function DesktopLayout({
             onOpenActor={openSearchKeyword}
             onToggleWatchlist={onToggleWatchlist}
             onTagsChange={onTagsChange}
+            onConvertMp4={setConvertTarget}
+            onConverted={() => { onReload(true); onToast('已转为标准 MP4 并刷新片库') }}
             onProgress={onProgress}
           />
         )}
@@ -392,6 +397,14 @@ export function DesktopLayout({
         onDetail={openDetail}
         onToggleWatchlist={onToggleWatchlist}
         onTagsChange={onTagsChange}
+        onConvertMp4={setConvertTarget}
+        onConverted={() => { onReload(true); onToast('已转为标准 MP4 并刷新片库') }}
+      />
+      <ConvertMp4Dialog
+        movie={convertTarget}
+        ffmpegAvailable={!!data?.capabilities?.ffmpeg}
+        onClose={() => setConvertTarget(null)}
+        onStarted={(job) => onToast(`已开始转换「${job.title}」为标准 MP4`)}
       />
       <ConfirmDialog
         open={!!confirm}
