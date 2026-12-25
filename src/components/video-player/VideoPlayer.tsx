@@ -2,8 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { Captions, isHLSProvider, MediaPlayer, MediaProvider, Track, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance, type MediaProviderAdapter } from '@vidstack/react'
 import Hls from 'hls.js'
 import { ArrowLeft, Camera, Captions as CaptionsIcon, Check, FastForward, Maximize, Minimize, Pause, Play, RectangleHorizontal, RotateCcw, RotateCw, Scan, Volume2, VolumeX } from 'lucide-react'
-import type { Movie, ProgressItem, SubtitleTrack } from '@/types'
-import { saveCustomThumb } from '@/lib/api'
+import type { Movie, ProgressItem, StoryboardMeta, SubtitleTrack } from '@/types'
+import { fetchStoryboard, saveCustomThumb } from '@/lib/api'
 import { seekSecPerWidth, videoSrc } from '@/mobile/contract'
 import { cn, fmtTime } from '@/lib/utils'
 
@@ -304,7 +304,7 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, t
         </MediaProvider>
         <Captions className="vds-custom-captions pointer-events-none absolute inset-x-4 bottom-16 z-[2] flex flex-col items-center text-center" />
         <PlayerOverlay
-          movieId={movie.id}
+          movie={movie}
           title={movie.title}
           meta={meta}
           subtitles={movie.subtitles || []}
@@ -353,7 +353,7 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, t
    ===================================================================== */
 
 interface OverlayProps {
-  movieId: string
+  movie: Movie
   title: string
   meta: string
   subtitles: SubtitleTrack[]
@@ -371,9 +371,10 @@ interface OverlayProps {
 }
 
 function PlayerOverlay({
-  movieId, title, meta, subtitles, variant, embedded, theater, fitMode,
+  movie, title, meta, subtitles, variant, embedded, theater, fitMode,
   onToggleFit, onToggleTheater, onThumbUpdated, rotated, onClose, onEnterFs, onExitFs,
 }: OverlayProps) {
+  const movieId = movie.id
   const player = useMediaPlayer()
   const remote = useMediaRemote()
   const paused = useMediaState('paused')
@@ -825,6 +826,8 @@ function PlayerOverlay({
           onPointerDown={(e) => { e.stopPropagation(); poke() }}
         >
           <ScrubBar
+            movie={movie}
+            variant={variant}
             time={displayTime}
             duration={duration}
             buffered={bufferedEnd}
@@ -1075,10 +1078,20 @@ function PlayerOverlay({
 }
 
 /* =====================================================================
-   自绘进度条：36px 触控热区、缓冲轨、映室红进度条、拖拽加粗 + 悬浮时间气泡
+   自绘进度条：
+   - 36px 触控热区、缓冲轨、映室红进度条、拖拽加粗；
+   - PC 端悬停进度条显示单帧画面预览 + 时间；
+   - PC 端按住进度条向上拖拽（≥24px）展开 5 帧连续胶片预览条，左右精调定位；
+   - 优先使用服务端 ffmpeg 雪碧图（单张 ~200KB，60fps 零延迟），未装 ffmpeg 时对 <150MB 原生 MP4 轻量本地抽帧兜底，4K 大文件绝不抢带宽。
    ===================================================================== */
 
+const CLIENT_FALLBACK_MAX_BYTES = 150 * 1024 * 1024
+const PULL_UP_EXPAND_PX = 24
+const PULL_UP_COLLAPSE_PX = -8
+
 interface ScrubBarProps {
+  movie: Movie
+  variant: PlayerVariant
   time: number
   duration: number
   buffered: number
@@ -1089,9 +1102,170 @@ interface ScrubBarProps {
   onScrubEnd: (t: number) => void
 }
 
-function ScrubBar({ time, duration, buffered, scrubbing, rotated, onScrubStart, onScrubMove, onScrubEnd }: ScrubBarProps) {
+function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated, onScrubStart, onScrubMove, onScrubEnd }: ScrubBarProps) {
   const barRef = useRef<HTMLDivElement>(null)
   const dragging = useRef(false)
+  const startYRef = useRef(0)
+
+  const [hoverTime, setHoverTime] = useState<number | null>(null)
+  const [filmstripOpen, setFilmstripOpen] = useState(false)
+  const [storyboard, setStoryboard] = useState<StoryboardMeta | null>(null)
+
+  // 无 ffmpeg 时对中小体积原生 MP4 的单路轻量前端抽帧缓存（4K 大文件不启用，避免抢带宽）
+  const [clientFrames, setClientFrames] = useState<Record<number, string>>({})
+  const clientCacheRef = useRef<Map<number, string>>(new Map())
+  const clientQueueRef = useRef<number[]>([])
+  const clientBusyRef = useRef(false)
+  const clientVideoRef = useRef<HTMLVideoElement | null>(null)
+
+  const isDesktop = variant === 'desktop'
+  const allowClientFallback = isDesktop
+    && !storyboard?.ready
+    && !storyboard?.generating
+    && movie.playable
+    && !movie.transcode
+    && movie.format.toLowerCase() !== 'mkv'
+    && (movie.size || 0) < CLIENT_FALLBACK_MAX_BYTES
+
+  // 拉取服务端雪碧图元数据（若正在后台生成则轻轮询至就绪）
+  useEffect(() => {
+    if (!isDesktop) return
+    let cancelled = false
+    let pollTimer = 0
+    let tries = 0
+    const load = async () => {
+      const meta = await fetchStoryboard(movie.id)
+      if (cancelled) return
+      setStoryboard(meta)
+      if (!meta.ready && meta.generating && tries < 10) {
+        tries++
+        pollTimer = window.setTimeout(load, 2500)
+      }
+    }
+    load()
+    return () => {
+      cancelled = true
+      window.clearTimeout(pollTimer)
+    }
+  }, [isDesktop, movie.id])
+
+  // 卸载或换片时立刻销毁本地兜底离屏 <video> 释放连接
+  useEffect(() => {
+    clientCacheRef.current = new Map()
+    clientQueueRef.current = []
+    setClientFrames({})
+    return () => {
+      const v = clientVideoRef.current
+      clientVideoRef.current = null
+      clientQueueRef.current = []
+      clientBusyRef.current = false
+      if (v) {
+        try { v.pause(); v.removeAttribute('src'); v.load() } catch { /* 忽略 */ }
+      }
+    }
+  }, [movie.id])
+
+  const pumpClientFrames = useCallback(() => {
+    if (clientBusyRef.current || !clientQueueRef.current.length) return
+    const slot = clientQueueRef.current.shift()!
+    if (clientCacheRef.current.has(slot)) {
+      pumpClientFrames()
+      return
+    }
+    clientBusyRef.current = true
+    let v = clientVideoRef.current
+    if (!v) {
+      v = document.createElement('video')
+      v.muted = true
+      v.playsInline = true
+      v.preload = 'metadata'
+      v.src = videoSrc(movie)
+      clientVideoRef.current = v
+    }
+
+    const done = (url: string | null) => {
+      if (url) {
+        clientCacheRef.current.set(slot, url)
+        setClientFrames((prev) => ({ ...prev, [slot]: url }))
+      }
+      clientBusyRef.current = false
+      if (clientQueueRef.current.length) pumpClientFrames()
+    }
+
+    const doCapture = () => {
+      const vid = clientVideoRef.current
+      if (!vid || !vid.videoWidth || !vid.videoHeight) { done(null); return }
+      try {
+        const cw = 160
+        const ch = 90
+        const canvas = document.createElement('canvas')
+        canvas.width = cw
+        canvas.height = ch
+        const ctx = canvas.getContext('2d')
+        if (!ctx) { done(null); return }
+        ctx.fillStyle = '#000'
+        ctx.fillRect(0, 0, cw, ch)
+        const scale = Math.min(cw / vid.videoWidth, ch / vid.videoHeight)
+        const dw = Math.round(vid.videoWidth * scale)
+        const dh = Math.round(vid.videoHeight * scale)
+        ctx.drawImage(vid, Math.round((cw - dw) / 2), Math.round((ch - dh) / 2), dw, dh)
+        done(canvas.toDataURL('image/jpeg', 0.72))
+      } catch {
+        done(null)
+      }
+    }
+
+    const timer = window.setTimeout(() => {
+      if (v) { v.onseeked = null; v.onloadedmetadata = null }
+      done(null)
+    }, 3500)
+
+    const seekNow = () => {
+      const vid = clientVideoRef.current
+      if (!vid) { window.clearTimeout(timer); done(null); return }
+      const target = Math.max(0, Math.min(slot, Math.max(0, (vid.duration || duration || slot) - 0.1)))
+      vid.onseeked = () => {
+        window.clearTimeout(timer)
+        vid.onseeked = null
+        doCapture()
+      }
+      try {
+        if (Math.abs(vid.currentTime - target) < 0.08 && vid.readyState >= 2) {
+          window.clearTimeout(timer)
+          vid.onseeked = null
+          doCapture()
+        } else {
+          vid.currentTime = target
+        }
+      } catch {
+        window.clearTimeout(timer)
+        done(null)
+      }
+    }
+
+    if (v.readyState >= 1) seekNow()
+    else {
+      v.onloadedmetadata = () => { v!.onloadedmetadata = null; seekNow() }
+      v.onerror = () => { window.clearTimeout(timer); done(null) }
+      v.load()
+    }
+  }, [movie, duration])
+
+  const quantStep = duration > 0 ? Math.max(1, Math.min(15, Math.round(duration / 48))) : 2
+  const quantize = useCallback((sec: number) => Math.max(0, Math.round(sec / quantStep) * quantStep), [quantStep])
+
+  const requestClientSlots = useCallback((secs: number[]) => {
+    if (!allowClientFallback) return
+    let added = false
+    for (const s of secs) {
+      const q = quantize(s)
+      if (clientCacheRef.current.has(q) || clientQueueRef.current.includes(q)) continue
+      clientQueueRef.current.push(q)
+      if (clientQueueRef.current.length > 8) clientQueueRef.current.shift()
+      added = true
+    }
+    if (added) pumpClientFrames()
+  }, [allowClientFallback, quantize, pumpClientFrames])
 
   const calc = (clientX: number, clientY: number) => {
     const el = barRef.current
@@ -1107,25 +1281,86 @@ function ScrubBar({ time, duration, buffered, scrubbing, rotated, onScrubStart, 
     if (!duration) return
     e.stopPropagation()
     dragging.current = true
+    startYRef.current = e.clientY
+    setFilmstripOpen(false)
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
-    onScrubStart(calc(e.clientX, e.clientY))
+    const t = calc(e.clientX, e.clientY)
+    onScrubStart(t)
+    requestClientSlots([t])
   }
 
   const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragging.current) return
-    e.stopPropagation()
-    onScrubMove(calc(e.clientX, e.clientY))
+    if (!duration) return
+    const t = calc(e.clientX, e.clientY)
+    if (dragging.current) {
+      e.stopPropagation()
+      onScrubMove(t)
+      if (isDesktop) {
+        const pullUp = startYRef.current - e.clientY
+        if (!filmstripOpen && pullUp >= PULL_UP_EXPAND_PX) {
+          setFilmstripOpen(true)
+        } else if (filmstripOpen && pullUp < PULL_UP_COLLAPSE_PX) {
+          setFilmstripOpen(false)
+        }
+        if (pullUp >= PULL_UP_EXPAND_PX || filmstripOpen) {
+          requestClientSlots([-2, -1, 0, 1, 2].map((o) => Math.max(0, Math.min(duration, t + o * quantStep))))
+        } else {
+          requestClientSlots([t])
+        }
+      }
+      return
+    }
+    if (isDesktop && e.pointerType === 'mouse') {
+      setHoverTime(t)
+      requestClientSlots([t])
+    }
   }
 
   const onUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!dragging.current) return
     e.stopPropagation()
     dragging.current = false
+    setFilmstripOpen(false)
     onScrubEnd(calc(e.clientX, e.clientY))
   }
 
+  const previewTime = scrubbing ? time : hoverTime
+  const previewPct = duration > 0 && previewTime !== null ? Math.max(0, Math.min(100, (previewTime / duration) * 100)) : 0
   const pct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0
   const bufPct = duration > 0 ? Math.max(0, Math.min(100, (buffered / duration) * 100)) : 0
+  const hasFrameSource = Boolean(storyboard?.ready || allowClientFallback)
+
+  const renderThumbContent = (sec: number, tileW = 160, tileH = 90) => {
+    if (storyboard?.ready && storyboard.imageUrl && storyboard.cols && storyboard.rows && storyboard.count && storyboard.interval) {
+      const idx = Math.max(0, Math.min(storyboard.count - 1, Math.floor(sec / storyboard.interval)))
+      const col = idx % storyboard.cols
+      const row = Math.floor(idx / storyboard.cols)
+      return (
+        <div
+          className="h-full w-full bg-black"
+          style={{
+            backgroundImage: `url(${storyboard.imageUrl})`,
+            backgroundRepeat: 'no-repeat',
+            backgroundSize: `${storyboard.cols * tileW}px ${storyboard.rows * tileH}px`,
+            backgroundPosition: `-${col * tileW}px -${row * tileH}px`,
+          }}
+        />
+      )
+    }
+    const q = quantize(sec)
+    const imgUrl = clientFrames[q]
+    if (imgUrl) {
+      return <img src={imgUrl} alt="" aria-hidden draggable={false} className="h-full w-full object-cover" />
+    }
+    return <div className="h-full w-full bg-[#15171e]" />
+  }
+
+  const filmstripSlots = filmstripOpen && previewTime !== null
+    ? [-2, -1, 0, 1, 2].map((offset) => ({
+        offset,
+        sec: Math.max(0, Math.min(duration, previewTime + offset * quantStep)),
+      }))
+    : []
 
   return (
     <div
@@ -1140,16 +1375,70 @@ function ScrubBar({ time, duration, buffered, scrubbing, rotated, onScrubStart, 
       onPointerMove={onMove}
       onPointerUp={onUp}
       onPointerCancel={onUp}
+      onPointerLeave={() => { if (!dragging.current) setHoverTime(null) }}
       className="relative flex h-9 cursor-pointer touch-none items-center select-none"
     >
-      {/* 拖拽时的悬浮时间气泡 */}
-      {scrubbing && (
-        <div
-          className="pointer-events-none absolute -top-9 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191b22]/95 px-2.5 py-1 text-[12px] font-semibold tabular-nums text-white shadow-lg backdrop-blur-md"
-          style={{ left: `clamp(32px, ${pct}%, calc(100% - 32px))` }}
-        >
-          {fmtTime(time)}
+      {/* PC 向上拖拽展开：5 帧连续胶片预览条 */}
+      {isDesktop && scrubbing && filmstripOpen && previewTime !== null && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-[calc(100%+12px)] z-[15] flex flex-col items-center">
+          <div className="flex items-center gap-2 rounded-2xl border border-white/15 bg-[#12141a]/[.92] p-2 shadow-[0_18px_48px_rgba(0,0,0,.75)] backdrop-blur-md">
+            {filmstripSlots.map(({ offset, sec }) => {
+              const center = offset === 0
+              const w = center ? 148 : 116
+              const h = center ? 83 : 65
+              return (
+                <div
+                  key={offset}
+                  className={cn(
+                    'relative overflow-hidden rounded-lg bg-black transition-all duration-150',
+                    center ? 'ring-2 ring-white shadow-lg' : 'opacity-70 ring-1 ring-white/10',
+                  )}
+                  style={{ width: w, height: h }}
+                >
+                  {hasFrameSource ? renderThumbContent(sec, w, h) : <div className="h-full w-full bg-[#1a1c24]" />}
+                  <span className={cn(
+                    'absolute bottom-1 left-1/2 -translate-x-1/2 rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums',
+                    center ? 'bg-[#e50914] text-white' : 'bg-black/75 text-white/85',
+                  )}>
+                    {fmtTime(sec)}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+          <span className="mt-1.5 rounded-full bg-black/70 px-2.5 py-0.5 text-[11px] text-white/80 backdrop-blur-sm">
+            左右微调精确定位 · 松手跳转
+          </span>
         </div>
+      )}
+
+      {/* PC 悬停或横向拖拽：单帧预览卡 + 时间（无画源或移动端则退化为紧凑时间气泡） */}
+      {!filmstripOpen && previewTime !== null && (isDesktop || scrubbing) && (
+        isDesktop && hasFrameSource ? (
+          <div
+            className="pointer-events-none absolute bottom-[calc(100%+10px)] z-[15] flex -translate-x-1/2 flex-col items-center"
+            style={{ left: `clamp(88px, ${previewPct}%, calc(100% - 88px))` }}
+          >
+            <div className="relative h-[90px] w-[160px] overflow-hidden rounded-xl border border-white/20 bg-black shadow-[0_14px_36px_rgba(0,0,0,.7)]">
+              {renderThumbContent(previewTime, 160, 90)}
+              <span className="absolute bottom-1.5 left-1/2 -translate-x-1/2 rounded bg-black/80 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-white backdrop-blur-sm">
+                {fmtTime(previewTime)}
+              </span>
+            </div>
+            {scrubbing && (
+              <span className="mt-1 text-[10.5px] text-white/75 drop-shadow-[0_1px_3px_rgba(0,0,0,.9)]">
+                ↑ 上拉展开多帧预览
+              </span>
+            )}
+          </div>
+        ) : (
+          <div
+            className="pointer-events-none absolute -top-9 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191b22]/95 px-2.5 py-1 text-[12px] font-semibold tabular-nums text-white shadow-lg backdrop-blur-md"
+            style={{ left: `clamp(32px, ${previewPct}%, calc(100% - 32px))` }}
+          >
+            {fmtTime(previewTime)}
+          </div>
+        )
       )}
 
       {/* 轨道 */}

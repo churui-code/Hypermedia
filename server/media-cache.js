@@ -16,6 +16,12 @@ const STREAM_COOLDOWN_MS = 2500;
 const PROBE_TIMEOUT_MS = 12000;
 const THUMB_TIMEOUT_MS = 20000;
 const PREVIEW_TIMEOUT_MS = 50000;
+const STORYBOARD_TIMEOUT_MS = 90000;
+const SB_COLS = 8;
+const SB_ROWS = 6;
+const SB_MAX_FRAMES = SB_COLS * SB_ROWS; // 48 帧拼成 1 张 8×6 雪碧图
+const SB_TILE_W = 160;
+const SB_TILE_H = 90;
 
 function detectBinary(configuredPath, fallbackName, runtimeDir) {
   const isWin = process.platform === 'win32';
@@ -114,8 +120,10 @@ export function findManualCover(videoFullPath, allowFolderNames = true) {
 export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffprobePath, onMetadataUpdated }) {
   const thumbsDir = path.join(cacheDir, 'thumbs');
   const previewsDir = path.join(cacheDir, 'previews');
+  const storyboardsDir = path.join(cacheDir, 'storyboards');
   fs.mkdirSync(thumbsDir, { recursive: true });
   fs.mkdirSync(previewsDir, { recursive: true });
+  fs.mkdirSync(storyboardsDir, { recursive: true });
 
   const ffmpeg = detectBinary(ffmpegPath, 'ffmpeg', runtimeDir);
   const ffprobe = detectBinary(ffprobePath, 'ffprobe', runtimeDir);
@@ -133,6 +141,8 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
 
   const thumbPathOf = (id) => path.join(thumbsDir, `${id}.jpg`);
   const previewPathOf = (id) => path.join(previewsDir, `${id}.mp4`);
+  const storyboardImgOf = (id) => path.join(storyboardsDir, `${id}.jpg`);
+  const storyboardMetaOf = (id) => path.join(storyboardsDir, `${id}.json`);
 
   const hasThumbFile = (id) => fs.existsSync(thumbPathOf(id));
   const thumbMtimeMs = (id) => {
@@ -333,6 +343,90 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
     return task;
   }
 
+  function readStoryboardMeta(id) {
+    try {
+      const img = storyboardImgOf(id);
+      const metaFile = storyboardMetaOf(id);
+      if (!fs.existsSync(img) || !fs.existsSync(metaFile)) return null;
+      const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+      if (meta && meta.count > 0 && meta.cols > 0) return meta;
+    } catch { /* 忽略 */ }
+    return null;
+  }
+
+  /** 按需生成进度条雪碧图（8×6 网格 160×90，仅解关键帧，单张约 150~250KB，存在本机 SSD） */
+  function ensureStoryboard(movie) {
+    if (!movie?.path || !fs.existsSync(movie.path)) return { ready: false, generating: false, ffmpeg: ffmpeg.available };
+    const cached = readStoryboardMeta(movie.id);
+    if (cached) {
+      return {
+        ready: true,
+        generating: false,
+        ffmpeg: ffmpeg.available,
+        imageUrl: `/api/storyboard/${encodeURIComponent(movie.id)}/sprite.jpg?v=${cached.version || 1}`,
+        ...cached,
+      };
+    }
+    if (!ffmpeg.available) {
+      return { ready: false, generating: false, ffmpeg: false };
+    }
+
+    const key = `storyboard:${movie.id}`;
+    if (!inflight.has(key)) {
+      const task = (async () => {
+        const targetImg = storyboardImgOf(movie.id);
+        const targetMeta = storyboardMetaOf(movie.id);
+        const tmpImg = `${targetImg}.${process.pid}.${Date.now()}.tmp.jpg`;
+        try {
+          let rec = store.get(movie.id);
+          if (ffprobe.available && (!rec || rec.probeStatus !== 'done' || !(rec.duration > 0))) {
+            await probeMovie(movie);
+            rec = store.get(movie.id);
+          }
+          const duration = Math.max(4, (rec?.duration > 0 ? rec.duration : movie.duration) || 60);
+          const targetCount = Math.max(6, Math.min(SB_MAX_FRAMES, Math.round(duration / 3)));
+          const interval = Math.max(0.5, duration / targetCount);
+          const cols = Math.min(SB_COLS, targetCount);
+          const rows = Math.ceil(targetCount / cols);
+
+          const vf = `fps=1/${interval.toFixed(3)},scale=${SB_TILE_W}:${SB_TILE_H}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=${SB_TILE_W}:${SB_TILE_H}:(ow-iw)/2:(oh-ih)/2:black,tile=${cols}x${rows}`;
+          await runSpawn(ffmpeg.bin, [
+            '-hide_banner', '-loglevel', 'error',
+            '-skip_frame', 'nokey',
+            '-i', movie.path,
+            '-an', '-sn',
+            '-vf', vf,
+            '-frames:v', '1',
+            '-q:v', '6',
+            '-y', tmpImg,
+          ], STORYBOARD_TIMEOUT_MS);
+
+          if (fs.existsSync(tmpImg) && fs.statSync(tmpImg).size > 0) {
+            fs.renameSync(tmpImg, targetImg);
+            const meta = {
+              cols,
+              rows,
+              count: targetCount,
+              width: SB_TILE_W,
+              height: SB_TILE_H,
+              duration,
+              interval,
+              version: Date.now(),
+            };
+            fs.writeFileSync(targetMeta, JSON.stringify(meta), 'utf8');
+          }
+        } catch {
+          try { if (fs.existsSync(tmpImg)) fs.unlinkSync(tmpImg); } catch { /* 忽略 */ }
+        } finally {
+          inflight.delete(key);
+        }
+      })();
+      inflight.set(key, task);
+    }
+
+    return { ready: false, generating: true, ffmpeg: true };
+  }
+
   async function pumpBackground() {
     if (bgRunning) return;
     if (!bgQueue.length) return;
@@ -399,7 +493,7 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
   }
 
   function removeCache(id) {
-    for (const f of [thumbPathOf(id), previewPathOf(id)]) {
+    for (const f of [thumbPathOf(id), previewPathOf(id), storyboardImgOf(id), storyboardMetaOf(id)]) {
       try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch { /* 忽略 */ }
     }
   }
@@ -408,7 +502,13 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
     if (!oldId) return;
     if (!newId) { removeCache(oldId); return; }
     if (oldId === newId) return;
-    for (const [src, dst] of [[thumbPathOf(oldId), thumbPathOf(newId)], [previewPathOf(oldId), previewPathOf(newId)]]) {
+    const pairs = [
+      [thumbPathOf(oldId), thumbPathOf(newId)],
+      [previewPathOf(oldId), previewPathOf(newId)],
+      [storyboardImgOf(oldId), storyboardImgOf(newId)],
+      [storyboardMetaOf(oldId), storyboardMetaOf(newId)],
+    ];
+    for (const [src, dst] of pairs) {
       try {
         if (fs.existsSync(src)) fs.renameSync(src, dst);
       } catch { /* 忽略 */ }
@@ -418,7 +518,7 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
   function clearAll() {
     bgQueue.length = 0;
     bgQueuedKeys.clear();
-    for (const dir of [thumbsDir, previewsDir]) {
+    for (const dir of [thumbsDir, previewsDir, storyboardsDir]) {
       try {
         for (const name of fs.readdirSync(dir)) {
           try { fs.unlinkSync(path.join(dir, name)); } catch { /* 忽略 */ }
@@ -479,6 +579,8 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
     },
     ensureThumb,
     ensurePreview,
+    ensureStoryboard,
+    storyboardImgOf,
     probeMovie,
     enqueueWarmup,
     removeCache,
@@ -488,6 +590,7 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
       const dbStats = store.stats();
       const thumbFiles = dirStats(thumbsDir);
       const previewFiles = dirStats(previewsDir);
+      const sbFiles = dirStats(storyboardsDir);
       return {
         engine: dbStats.engine,
         ffmpeg: ffmpeg.available,
@@ -497,7 +600,7 @@ export function createMediaCache({ cacheDir, runtimeDir, store, ffmpegPath, ffpr
         probedFiles: dbStats.probed,
         thumbCount: thumbFiles.count,
         previewCount: previewFiles.count,
-        cacheBytes: thumbFiles.bytes + previewFiles.bytes,
+        cacheBytes: thumbFiles.bytes + previewFiles.bytes + sbFiles.bytes,
         queueLength: bgQueue.length,
         activeStreams,
         warming: bgRunning || bgQueue.length > 0,

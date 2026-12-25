@@ -1,4 +1,4 @@
-import type { MovieResponse, ProgressMap, ProgressItem, BrowseRoot, BrowseResponse, CacheStatus, ConvertJob } from '@/types'
+import type { MovieResponse, ProgressMap, ProgressItem, BrowseRoot, BrowseResponse, CacheStatus, ConvertJob, StoryboardMeta } from '@/types'
 
 const LS_KEY = 'filmbox_progress_v1'
 
@@ -95,6 +95,12 @@ export async function saveCustomThumb(id: string, dataUrl: string): Promise<{ ok
     body: JSON.stringify({ dataUrl }),
   })
   if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function fetchStoryboard(id: string): Promise<StoryboardMeta> {
+  const r = await fetch(`/api/storyboard/${encodeURIComponent(id)}`)
+  if (!r.ok) return { ready: false, generating: false, ffmpeg: false }
   return r.json()
 }
 

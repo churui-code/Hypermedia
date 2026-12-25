@@ -144,6 +144,20 @@ export interface ConvertJob {
   updatedAt: number
 }
 
+export interface StoryboardMeta {
+  ready: boolean
+  generating?: boolean
+  ffmpeg?: boolean
+  imageUrl?: string
+  cols?: number
+  rows?: number
+  count?: number
+  width?: number
+  height?: number
+  duration?: number
+  interval?: number
+}
+
 export interface ProgressItem {
   position: number
   duration: number

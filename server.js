@@ -1128,6 +1128,36 @@ const server = http.createServer(async (req, res) => {
       return s.pipe(res);
     }
 
+    // 进度条雪碧图元数据与拼图下发（GET /api/storyboard/:id 与 /api/storyboard/:id/sprite.jpg）
+    if (p.startsWith('/api/storyboard/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const rest = p.slice('/api/storyboard/'.length);
+      if (rest.endsWith('/sprite.jpg')) {
+        const id = decodeURIComponent(rest.slice(0, -'/sprite.jpg'.length));
+        const imgPath = mediaCache.storyboardImgOf(id);
+        if (!fs.existsSync(imgPath)) {
+          res.writeHead(404);
+          return res.end();
+        }
+        const stat = fs.statSync(imgPath);
+        res.writeHead(200, {
+          'Content-Type': 'image/jpeg',
+          'Content-Length': stat.size,
+          'Cache-Control': 'public, max-age=604800',
+        });
+        if (req.method === 'HEAD') return res.end();
+        const s = fs.createReadStream(imgPath);
+        res.on('close', () => s.destroy());
+        s.on('error', () => { if (!res.writableEnded) res.end(); });
+        return s.pipe(res);
+      }
+      const id = decodeURIComponent(rest);
+      const movie = getLibraryCache().movieById.get(id);
+      if (!movie || !movie.path) {
+        return sendJson(res, { ready: false, generating: false, ffmpeg: mediaCache.ffmpegAvailable }, 404);
+      }
+      return sendJson(res, mediaCache.ensureStoryboard(movie));
+    }
+
     // 本机 SSD 静音动态预览短片（约 300~500KB，彻底避免首页预览拉 4K 原流）
     if (p.startsWith('/api/preview/') && (req.method === 'GET' || req.method === 'HEAD')) {
       const id = decodeURIComponent(p.slice('/api/preview/'.length));
