@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { Captions, isHLSProvider, MediaPlayer, MediaProvider, Track, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance, type MediaProviderAdapter } from '@vidstack/react'
 import Hls from 'hls.js'
-import { ArrowLeft, Camera, Captions as CaptionsIcon, Check, FastForward, Maximize, Minimize, Pause, Play, RectangleHorizontal, RotateCcw, RotateCw, Scan, Volume2, VolumeX } from 'lucide-react'
-import type { Movie, ProgressItem, StoryboardMeta, SubtitleTrack } from '@/types'
-import { fetchStoryboard, saveCustomThumb } from '@/lib/api'
+import { ArrowLeft, Camera, Captions as CaptionsIcon, Check, FastForward, LayoutGrid, Maximize, Minimize, Pause, Play, RectangleHorizontal, RotateCcw, RotateCw, Scan, Volume2, VolumeX } from 'lucide-react'
+import type { Movie, ProgressItem, SubtitleTrack } from '@/types'
+import { saveCustomThumb } from '@/lib/api'
 import { seekSecPerWidth, videoSrc } from '@/mobile/contract'
 import { cn, fmtTime } from '@/lib/utils'
+import { PlayerStoryboardOverlay, StoryboardTileGraphic, useMovieStoryboard } from './StoryboardStrip'
 
 /* =====================================================================
    影院风通用播放器（PC / 移动端共用）：
@@ -30,6 +31,10 @@ export interface VideoPlayerProps {
   onToggleTheater?: () => void
   /** 用户将当前画面设为封面后回调（刷新片库封面 URL） */
   onThumbUpdated?: () => void
+  /** 外部跳转指令（如 PC 观影页下方整片缩略图条点击跳转） */
+  seekRequest?: { time: number; seq: number } | null
+  /** 播放时间轻回调（供外部速览条高亮当前帧） */
+  onTimeTick?: (time: number, duration: number) => void
   onClose?: () => void
   onEnded?: () => void
   onProgress: (id: string, position: number, duration: number, title: string, completed: boolean) => void
@@ -139,15 +144,25 @@ const ROTATED_STYLE: CSSProperties & Record<`--${string}`, string | number | und
   transform: 'rotate(90deg) translateY(-100%)', transformOrigin: 'top left', zIndex: 100,
 }
 
-export function VideoPlayer({ movie, savedProgress, variant, embedded = false, theater = false, onToggleTheater, onThumbUpdated, onClose, onEnded, onProgress }: VideoPlayerProps) {
+export function VideoPlayer({ movie, savedProgress, variant, embedded = false, theater = false, onToggleTheater, onThumbUpdated, seekRequest, onTimeTick, onClose, onEnded, onProgress }: VideoPlayerProps) {
   const player = useRef<MediaPlayerInstance | null>(null)
   const lastReport = useRef(0)
+  const lastTick = useRef(0)
   const resumed = useRef(false)
   const finished = useRef(false)
   const cache = useRef({ pos: 0, dur: 0 })
-  const live = useRef({ movie, onProgress, onClose, onEnded, onToggleTheater })
-  live.current = { movie, onProgress, onClose, onEnded, onToggleTheater }
+  const live = useRef({ movie, onProgress, onClose, onEnded, onToggleTheater, onTimeTick })
+  live.current = { movie, onProgress, onClose, onEnded, onToggleTheater, onTimeTick }
   const [fitMode, setFitMode] = useState<'contain' | 'cover'>('contain')
+
+  // 响应外部点击整片缩略图条跳转
+  useEffect(() => {
+    if (!seekRequest || !player.current) return
+    const p = player.current
+    const dur = p.duration || movie.duration || Infinity
+    p.currentTime = Math.max(0, Math.min(dur, seekRequest.time))
+    if (p.paused) p.play().catch(() => {})
+  }, [seekRequest, movie.duration])
 
   const [rotated, setRotated] = useState(false)
   useEffect(() => {
@@ -215,7 +230,12 @@ export function VideoPlayer({ movie, savedProgress, variant, embedded = false, t
     const p = player.current
     if (!p) return
     cache.current = { pos: p.currentTime, dur: p.duration }
-    if (!p.paused && Date.now() - lastReport.current >= REPORT_EVERY) report()
+    const now = Date.now()
+    if (live.current.onTimeTick && now - lastTick.current >= 900) {
+      lastTick.current = now
+      live.current.onTimeTick(p.currentTime, p.duration || movie.duration || 0)
+    }
+    if (!p.paused && now - lastReport.current >= REPORT_EVERY) report()
   }
 
   useLayoutEffect(() => { finished.current = false; return () => finish() }, [finish])
@@ -391,6 +411,7 @@ function PlayerOverlay({
   const [visible, setVisible] = useState(true)
   const [speedOpen, setSpeedOpen] = useState(false)
   const [subOpen, setSubOpen] = useState(false)
+  const [wallOpen, setWallOpen] = useState(false)
   const [scrubTime, setScrubTime] = useState<number | null>(null)
   const [boostRate, setBoostRate] = useState<number | null>(null)
   const [savingCover, setSavingCover] = useState(false)
@@ -406,7 +427,7 @@ function PlayerOverlay({
     holdTimer: 0, boosting: false, preRate: 1,
   })
 
-  const holdOpen = paused || speedOpen || subOpen || scrubTime !== null
+  const holdOpen = paused || speedOpen || subOpen || wallOpen || scrubTime !== null
   const hideDelay = variant === 'desktop' ? AUTO_HIDE_MS_DESKTOP : AUTO_HIDE_MS_MOBILE
 
   const clearHide = useCallback(() => window.clearTimeout(hideTimer.current), [])
@@ -678,6 +699,21 @@ function PlayerOverlay({
         </div>
       )}
 
+      {/* 播放器内整片画面速览图墙浮层（PC 全屏 & 移动端通用） */}
+      {wallOpen && (
+        <PlayerStoryboardOverlay
+          movie={movie}
+          currentTime={currentTime}
+          duration={duration || movie.duration || 0}
+          onSelectTime={(sec) => {
+            if (player) player.currentTime = sec
+            if (paused) remote.play()
+            poke()
+          }}
+          onClose={() => { setWallOpen(false); poke() }}
+        />
+      )}
+
       {/* 长按 2× 快进悬浮胶囊 */}
       {boostRate !== null && (
         <div className="pointer-events-none absolute left-1/2 top-[12%] z-[5] inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-white/15 bg-black/70 px-3.5 py-1.5 text-[13px] font-semibold text-white shadow-[0_10px_28px_rgba(0,0,0,.55)] backdrop-blur-md">
@@ -732,6 +768,14 @@ function PlayerOverlay({
             </div>
             {variant === 'mobile' && (
               <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => { setWallOpen(true); poke() }}
+                  aria-label="整片画面速览"
+                  className="inline-flex h-11 w-11 items-center justify-center rounded-full text-white/90 transition-transform active:scale-90 active:bg-white/10"
+                >
+                  <LayoutGrid size={19} />
+                </button>
                 <button
                   type="button"
                   disabled={savingCover}
@@ -955,18 +999,34 @@ function PlayerOverlay({
                 </div>
               )}
 
-              {/* 将当前画面设为封面（桌面端放底栏右侧；移动端放在顶栏右上角） */}
+              {/* 将当前画面设为封面 + 整片画面速览图墙（全屏也可一键选画面） */}
               {variant === 'desktop' && (
-                <button
-                  type="button"
-                  disabled={savingCover}
-                  onClick={captureCurrentCover}
-                  aria-label="将当前画面设为封面"
-                  title="将当前画面设为封面"
-                  className="inline-flex h-9 w-9 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/10 hover:text-white active:scale-95 disabled:opacity-45"
-                >
-                  <Camera size={17} />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => { setWallOpen((v) => !v); setSpeedOpen(false); setSubOpen(false); poke() }}
+                    aria-label="整片画面速览"
+                    title="整片画面速览"
+                    className={cn(
+                      'inline-flex h-9 w-9 items-center justify-center rounded-full transition-colors active:scale-95',
+                      wallOpen
+                        ? 'bg-white/[.18] text-white ring-1 ring-white/20'
+                        : 'text-white/80 hover:bg-white/10 hover:text-white',
+                    )}
+                  >
+                    <LayoutGrid size={17} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingCover}
+                    onClick={captureCurrentCover}
+                    aria-label="将当前画面设为封面"
+                    title="将当前画面设为封面"
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/10 hover:text-white active:scale-95 disabled:opacity-45"
+                  >
+                    <Camera size={17} />
+                  </button>
+                </>
               )}
 
               {/* 画面比例切换：适应 / 铺满去黑边 */}
@@ -1078,20 +1138,11 @@ function PlayerOverlay({
 }
 
 /* =====================================================================
-   自绘进度条：
-   - 移动端（variant === 'mobile'）：保持轻巧的 36px 触控热区 + 拖拽时间气泡，完全不受桌面端逻辑影响；
-   - PC 端（variant === 'desktop'）：
-     1) 悬停 / 横向拖拽（粗调）：整条对应全片时长，上方浮出 160×90 单帧预览 + 时间；
-     2) 按住向上拖拽（≥24px）进入「精确寻帧模式（YouTube / 剪映式局部放大时间轴）」：
-        以当前位置为锚点放大时间比例尺（每拖 128px 仅微调 1 帧步长），铺满播放器宽度的连续胶片在正中固定红色准星下像素级平滑滚动；
-        松手精准跳转至准星时间；向下拖回进度条平滑退回粗调。
+   自绘进度条（精简干净版）：
+   - 移动端（variant === 'mobile'）：36px 触控热区 + 拖拽时间气泡；
+   - PC 端（variant === 'desktop'）：悬停 / 拖拽进度条显示单帧画面预览 + 精确时间（复用共享雪碧图/帧缓存，零额外抽帧）；
+     整片画面速览由播放器正下方速览条与底栏「画面速览」图墙统一承担。
    ===================================================================== */
-
-const CLIENT_FALLBACK_MAX_BYTES = 150 * 1024 * 1024
-const PULL_UP_EXPAND_PX = 24
-const PULL_UP_COLLAPSE_PX = -8
-const FINE_TILE_W = 128
-const FINE_TILE_H = 72
 
 interface ScrubBarProps {
   movie: Movie
@@ -1109,180 +1160,11 @@ interface ScrubBarProps {
 function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated, onScrubStart, onScrubMove, onScrubEnd }: ScrubBarProps) {
   const barRef = useRef<HTMLDivElement>(null)
   const dragging = useRef(false)
-  const startYRef = useRef(0)
-  const fineModeRef = useRef(false)
-  const anchorXRef = useRef(0)
-  const anchorTimeRef = useRef(0)
-  const currentScrubRef = useRef(0)
-
   const [hoverTime, setHoverTime] = useState<number | null>(null)
-  const [filmstripOpen, setFilmstripOpen] = useState(false)
-  const [barWidth, setBarWidth] = useState(720)
-  const [storyboard, setStoryboard] = useState<StoryboardMeta | null>(null)
-
-  // 无 ffmpeg 时对中小体积原生 MP4 的单路轻量前端抽帧缓存（4K 大文件不启用，避免抢带宽）
-  const [clientFrames, setClientFrames] = useState<Record<number, string>>({})
-  const clientCacheRef = useRef<Map<number, string>>(new Map())
-  const clientQueueRef = useRef<number[]>([])
-  const clientBusyRef = useRef(false)
-  const clientVideoRef = useRef<HTMLVideoElement | null>(null)
-
   const isDesktop = variant === 'desktop'
-  const allowClientFallback = isDesktop
-    && !storyboard?.ready
-    && !storyboard?.generating
-    && movie.playable
-    && !movie.transcode
-    && movie.format.toLowerCase() !== 'mkv'
-    && (movie.size || 0) < CLIENT_FALLBACK_MAX_BYTES
+  const sb = useMovieStoryboard(movie, duration, isDesktop)
 
-  // 拉取服务端雪碧图元数据（若正在后台生成则轻轮询至就绪）
-  useEffect(() => {
-    if (!isDesktop) return
-    let cancelled = false
-    let pollTimer = 0
-    let tries = 0
-    const load = async () => {
-      const meta = await fetchStoryboard(movie.id)
-      if (cancelled) return
-      setStoryboard(meta)
-      if (!meta.ready && meta.generating && tries < 10) {
-        tries++
-        pollTimer = window.setTimeout(load, 2500)
-      }
-    }
-    load()
-    return () => {
-      cancelled = true
-      window.clearTimeout(pollTimer)
-    }
-  }, [isDesktop, movie.id])
-
-  // 卸载或换片时立刻销毁本地兜底离屏 <video> 释放连接
-  useEffect(() => {
-    clientCacheRef.current = new Map()
-    clientQueueRef.current = []
-    setClientFrames({})
-    return () => {
-      const v = clientVideoRef.current
-      clientVideoRef.current = null
-      clientQueueRef.current = []
-      clientBusyRef.current = false
-      if (v) {
-        try { v.pause(); v.removeAttribute('src'); v.load() } catch { /* 忽略 */ }
-      }
-    }
-  }, [movie.id])
-
-  const pumpClientFrames = useCallback(() => {
-    if (clientBusyRef.current || !clientQueueRef.current.length) return
-    const slot = clientQueueRef.current.shift()!
-    if (clientCacheRef.current.has(slot)) {
-      pumpClientFrames()
-      return
-    }
-    clientBusyRef.current = true
-    let v = clientVideoRef.current
-    if (!v) {
-      v = document.createElement('video')
-      v.muted = true
-      v.playsInline = true
-      v.preload = 'metadata'
-      v.src = videoSrc(movie)
-      clientVideoRef.current = v
-    }
-
-    const done = (url: string | null) => {
-      if (url) {
-        clientCacheRef.current.set(slot, url)
-        setClientFrames((prev) => ({ ...prev, [slot]: url }))
-      }
-      clientBusyRef.current = false
-      if (clientQueueRef.current.length) pumpClientFrames()
-    }
-
-    const doCapture = () => {
-      const vid = clientVideoRef.current
-      if (!vid || !vid.videoWidth || !vid.videoHeight) { done(null); return }
-      try {
-        const cw = 160
-        const ch = 90
-        const canvas = document.createElement('canvas')
-        canvas.width = cw
-        canvas.height = ch
-        const ctx = canvas.getContext('2d')
-        if (!ctx) { done(null); return }
-        ctx.fillStyle = '#000'
-        ctx.fillRect(0, 0, cw, ch)
-        const scale = Math.min(cw / vid.videoWidth, ch / vid.videoHeight)
-        const dw = Math.round(vid.videoWidth * scale)
-        const dh = Math.round(vid.videoHeight * scale)
-        ctx.drawImage(vid, Math.round((cw - dw) / 2), Math.round((ch - dh) / 2), dw, dh)
-        done(canvas.toDataURL('image/jpeg', 0.72))
-      } catch {
-        done(null)
-      }
-    }
-
-    const timer = window.setTimeout(() => {
-      if (v) { v.onseeked = null; v.onloadedmetadata = null }
-      done(null)
-    }, 3500)
-
-    const seekNow = () => {
-      const vid = clientVideoRef.current
-      if (!vid) { window.clearTimeout(timer); done(null); return }
-      const target = Math.max(0, Math.min(slot, Math.max(0, (vid.duration || duration || slot) - 0.1)))
-      vid.onseeked = () => {
-        window.clearTimeout(timer)
-        vid.onseeked = null
-        doCapture()
-      }
-      try {
-        if (Math.abs(vid.currentTime - target) < 0.08 && vid.readyState >= 2) {
-          window.clearTimeout(timer)
-          vid.onseeked = null
-          doCapture()
-        } else {
-          vid.currentTime = target
-        }
-      } catch {
-        window.clearTimeout(timer)
-        done(null)
-      }
-    }
-
-    if (v.readyState >= 1) seekNow()
-    else {
-      v.onloadedmetadata = () => { v!.onloadedmetadata = null; seekNow() }
-      v.onerror = () => { window.clearTimeout(timer); done(null) }
-      v.load()
-    }
-  }, [movie, duration])
-
-  // 精确胶片条每格代表的秒数（雪碧图就绪时对齐其帧间隔；否则按片长自适应 2~10 秒/格）
-  const fineStepSec = storyboard?.ready && storyboard.interval
-    ? Math.max(1, Math.round(storyboard.interval))
-    : duration > 0
-      ? Math.max(2, Math.min(10, Math.round(duration / 60)))
-      : 5
-
-  const quantize = useCallback((sec: number) => Math.max(0, Math.round(sec / fineStepSec) * fineStepSec), [fineStepSec])
-
-  const requestClientSlots = useCallback((secs: number[]) => {
-    if (!allowClientFallback) return
-    let added = false
-    for (const s of secs) {
-      const q = quantize(s)
-      if (clientCacheRef.current.has(q) || clientQueueRef.current.includes(q)) continue
-      clientQueueRef.current.push(q)
-      if (clientQueueRef.current.length > 12) clientQueueRef.current.shift()
-      added = true
-    }
-    if (added) pumpClientFrames()
-  }, [allowClientFallback, quantize, pumpClientFrames])
-
-  const calcCoarse = (clientX: number, clientY: number) => {
+  const calc = (clientX: number, clientY: number) => {
     const el = barRef.current
     if (!el || !duration) return 0
     const r = el.getBoundingClientRect()
@@ -1292,136 +1174,38 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
     return ratio * duration
   }
 
-  const clampDur = (sec: number) => Math.max(0, Math.min(duration || 0, sec))
-
-  const requestVisibleFineSlots = (centerSec: number, widthPx: number) => {
-    const half = Math.ceil(widthPx / 2 / FINE_TILE_W) + 1
-    const base = Math.floor(centerSec / fineStepSec)
-    const slots: number[] = []
-    for (let k = base - half; k <= base + half; k++) {
-      const s = k * fineStepSec
-      if (s >= 0 && s <= duration) slots.push(s)
-    }
-    requestClientSlots(slots)
-  }
-
   const onDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!duration) return
     e.stopPropagation()
     dragging.current = true
-    startYRef.current = e.clientY
-    fineModeRef.current = false
-    setFilmstripOpen(false)
-    if (barRef.current) setBarWidth(barRef.current.clientWidth || 720)
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
-    const t = calcCoarse(e.clientX, e.clientY)
-    currentScrubRef.current = t
-    onScrubStart(t)
-    requestClientSlots([t])
+    onScrubStart(calc(e.clientX, e.clientY))
   }
 
   const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!duration) return
+    const t = calc(e.clientX, e.clientY)
     if (dragging.current) {
       e.stopPropagation()
-      if (isDesktop) {
-        const pullUp = startYRef.current - e.clientY
-        // 进入局部放大精确模式：以当前时间和光标 X 为锚点切换比例尺
-        if (!fineModeRef.current && pullUp >= PULL_UP_EXPAND_PX) {
-          fineModeRef.current = true
-          anchorXRef.current = e.clientX
-          anchorTimeRef.current = currentScrubRef.current
-          const w = barRef.current?.clientWidth || barWidth
-          setBarWidth(w)
-          setFilmstripOpen(true)
-          requestVisibleFineSlots(currentScrubRef.current, w)
-        } else if (fineModeRef.current && pullUp < PULL_UP_COLLAPSE_PX) {
-          // 向下拉回进度条：退回粗调模式
-          fineModeRef.current = false
-          setFilmstripOpen(false)
-        }
-
-        if (fineModeRef.current) {
-          // 局部放大比例尺：每横向移动 1 格宽度（128px）仅微调 fineStepSec 秒（相比全片粗调精细数十倍）
-          const dx = e.clientX - anchorXRef.current
-          const nextT = clampDur(anchorTimeRef.current + (dx / FINE_TILE_W) * fineStepSec)
-          currentScrubRef.current = nextT
-          onScrubMove(nextT)
-          requestVisibleFineSlots(nextT, barRef.current?.clientWidth || barWidth)
-          return
-        }
-      }
-
-      const t = calcCoarse(e.clientX, e.clientY)
-      currentScrubRef.current = t
       onScrubMove(t)
-      if (isDesktop) requestClientSlots([t])
       return
     }
     if (isDesktop && e.pointerType === 'mouse') {
-      const t = calcCoarse(e.clientX, e.clientY)
       setHoverTime(t)
-      requestClientSlots([t])
     }
   }
 
   const onUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!dragging.current) return
     e.stopPropagation()
-    const finalTime = fineModeRef.current ? currentScrubRef.current : calcCoarse(e.clientX, e.clientY)
     dragging.current = false
-    fineModeRef.current = false
-    setFilmstripOpen(false)
-    onScrubEnd(finalTime)
+    onScrubEnd(calc(e.clientX, e.clientY))
   }
 
   const previewTime = scrubbing ? time : hoverTime
   const previewPct = duration > 0 && previewTime !== null ? Math.max(0, Math.min(100, (previewTime / duration) * 100)) : 0
   const pct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0
   const bufPct = duration > 0 ? Math.max(0, Math.min(100, (buffered / duration) * 100)) : 0
-  const hasFrameSource = Boolean(storyboard?.ready || allowClientFallback)
-
-  const renderThumbContent = (sec: number, tileW = 160, tileH = 90) => {
-    if (storyboard?.ready && storyboard.imageUrl && storyboard.cols && storyboard.rows && storyboard.count && storyboard.interval) {
-      const idx = Math.max(0, Math.min(storyboard.count - 1, Math.floor(sec / storyboard.interval)))
-      const col = idx % storyboard.cols
-      const row = Math.floor(idx / storyboard.cols)
-      return (
-        <div
-          className="h-full w-full bg-black"
-          style={{
-            backgroundImage: `url(${storyboard.imageUrl})`,
-            backgroundRepeat: 'no-repeat',
-            backgroundSize: `${storyboard.cols * tileW}px ${storyboard.rows * tileH}px`,
-            backgroundPosition: `-${col * tileW}px -${row * tileH}px`,
-          }}
-        />
-      )
-    }
-    const q = quantize(sec)
-    const imgUrl = clientFrames[q]
-    if (imgUrl) {
-      return <img src={imgUrl} alt="" aria-hidden draggable={false} className="h-full w-full object-cover" />
-    }
-    return <div className="h-full w-full bg-[#15171e]" />
-  }
-
-  // 计算连续可滚动胶片条的可见切片（以当前精确时间居中，像素级平滑位移）
-  const fineTiles = (() => {
-    if (!isDesktop || !scrubbing || !filmstripOpen || previewTime === null || duration <= 0) return []
-    const half = Math.ceil(barWidth / 2 / FINE_TILE_W) + 1
-    const exactIdx = previewTime / fineStepSec
-    const centerIdx = Math.floor(exactIdx)
-    const out: Array<{ key: number; sec: number; leftPx: number }> = []
-    for (let k = centerIdx - half; k <= centerIdx + half; k++) {
-      const sec = k * fineStepSec
-      if (sec < 0 || sec > duration + 0.01) continue
-      // 格子的左边缘相对准星中心的位置：当 exactIdx == k 时，该帧左缘刚好对齐准星
-      const leftPx = barWidth / 2 + (k - exactIdx) * FINE_TILE_W
-      out.push({ key: k, sec: Math.min(duration, sec), leftPx })
-    }
-    return out
-  })()
 
   return (
     <div
@@ -1439,72 +1223,19 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
       onPointerLeave={() => { if (!dragging.current) setHoverTime(null) }}
       className="relative flex h-9 cursor-pointer touch-none items-center select-none"
     >
-      {/* PC 向上拖拽展开：YouTube / 剪映式全宽连续放大胶片时间轴 */}
-      {isDesktop && scrubbing && filmstripOpen && previewTime !== null && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-[calc(100%+12px)] z-[15] flex flex-col items-center">
-          {/* 正中准星精确时间标 */}
-          <div className="mb-1.5 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#15171f]/95 px-3 py-0.5 text-[12px] font-semibold tabular-nums text-white shadow-lg backdrop-blur-md">
-            <span className="h-1.5 w-1.5 rounded-full bg-[#e50914]" />
-            <span>{fmtTime(previewTime)}</span>
-            <span className="text-[10.5px] font-normal text-white/55">精确寻帧</span>
-          </div>
-
-          {/* 铺满播放器宽度的连续滚动胶片窗口 */}
+      {/* PC 悬停或拖拽：单帧预览卡 + 时间（无画源或移动端退化为紧凑时间气泡） */}
+      {previewTime !== null && (isDesktop || scrubbing) && (
+        isDesktop && sb.hasSource ? (
           <div
-            className="relative w-full overflow-hidden rounded-xl border border-white/15 bg-[#0e1016]/95 shadow-[0_18px_50px_rgba(0,0,0,.8)] backdrop-blur-md"
-            style={{ height: FINE_TILE_H + 12 }}
-          >
-            {/* 连续胶片带（随精细时间像素级滚动） */}
-            <div className="relative h-full w-full">
-              {fineTiles.map(({ key, sec, leftPx }) => (
-                <div
-                  key={key}
-                  className="absolute top-[6px] overflow-hidden border-r border-black/60 bg-black"
-                  style={{ left: leftPx, width: FINE_TILE_W, height: FINE_TILE_H }}
-                >
-                  {hasFrameSource ? renderThumbContent(sec, FINE_TILE_W, FINE_TILE_H) : <div className="h-full w-full bg-[#1a1c24]" />}
-                  <span className="absolute bottom-1 left-1.5 rounded bg-black/70 px-1 py-px text-[9.5px] font-medium tabular-nums text-white/80">
-                    {fmtTime(sec)}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            {/* 左右边缘渐隐暗幕，增强无限卷轴胶片感 */}
-            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-[#0e1016] to-transparent" />
-            <div aria-hidden className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-[#0e1016] to-transparent" />
-
-            {/* 正中固定红色播放头准星线 */}
-            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-1/2 z-10 w-[2px] -translate-x-1/2 bg-[#e50914] shadow-[0_0_10px_rgba(229,9,20,.9)]">
-              <span className="absolute -top-0.5 left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 bg-[#f2f3f5]" />
-              <span className="absolute -bottom-0.5 left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 bg-[#f2f3f5]" />
-            </div>
-          </div>
-
-          <span className="mt-1 text-[10.5px] text-white/70 drop-shadow-[0_1px_3px_rgba(0,0,0,.9)]">
-            左右慢移精细微调（每格 {fineStepSec} 秒）· 下拉退回粗调 · 松手跳转
-          </span>
-        </div>
-      )}
-
-      {/* PC 悬停或横向粗调拖拽：单帧预览卡 + 时间（无画源或移动端则退化为紧凑时间气泡） */}
-      {!filmstripOpen && previewTime !== null && (isDesktop || scrubbing) && (
-        isDesktop && hasFrameSource ? (
-          <div
-            className="pointer-events-none absolute bottom-[calc(100%+10px)] z-[15] flex -translate-x-1/2 flex-col items-center"
+            className="pointer-events-none absolute bottom-[calc(100%+10px)] z-[15] -translate-x-1/2"
             style={{ left: `clamp(88px, ${previewPct}%, calc(100% - 88px))` }}
           >
             <div className="relative h-[90px] w-[160px] overflow-hidden rounded-xl border border-white/20 bg-black shadow-[0_14px_36px_rgba(0,0,0,.7)]">
-              {renderThumbContent(previewTime, 160, 90)}
+              <StoryboardTileGraphic sec={previewTime} meta={sb.meta} clientUrls={sb.clientUrls} width={160} height={90} />
               <span className="absolute bottom-1.5 left-1/2 -translate-x-1/2 rounded bg-black/80 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-white backdrop-blur-sm">
                 {fmtTime(previewTime)}
               </span>
             </div>
-            {scrubbing && (
-              <span className="mt-1 text-[10.5px] text-white/75 drop-shadow-[0_1px_3px_rgba(0,0,0,.9)]">
-                ↑ 上拉进入精确寻帧
-              </span>
-            )}
           </div>
         ) : (
           <div

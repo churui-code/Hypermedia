@@ -10,6 +10,7 @@ import {
 } from '@/mobile/contract'
 import { PreviewVideo, previewStart, useInView } from '@/mobile/PreviewVideo'
 import { VideoPlayer } from '@/components/video-player/VideoPlayer'
+import { WatchStoryboardStrip } from '@/components/video-player/StoryboardStrip'
 import { VideoTile } from '@/desktop/ui'
 import { ConvertMp4Button, useConvertJob } from '@/components/ConvertMp4Action'
 import type { TagMap } from '@/lib/local'
@@ -66,6 +67,9 @@ export function WatchView({
   const [addingTag, setAddingTag] = useState(false)
   const [tagDraft, setTagDraft] = useState('')
   const [recSeed, setRecSeed] = useState(0)
+  const [liveTime, setLiveTime] = useState(0)
+  const [liveDur, setLiveDur] = useState(movie.duration || 0)
+  const [seekReq, setSeekReq] = useState<{ time: number; seq: number } | null>(null)
   const [theater, setTheater] = useState(() => {
     try { return localStorage.getItem(THEATER_LS_KEY) === '1' } catch { return false }
   })
@@ -228,23 +232,36 @@ export function WatchView({
   const currentEpLabel = epIndex >= 0 && episodes ? episodes[epIndex].label : null
 
   const playerBox = (
-    <div
-      className={cn(
-        'relative w-full overflow-hidden rounded-2xl border border-white/[.08] bg-black shadow-[0_20px_60px_rgba(0,0,0,.55)]',
-        theater ? 'aspect-video max-h-[76vh]' : 'aspect-video',
-      )}
-    >
-      <VideoPlayer
-        key={movie.id}
+    <div>
+      <div
+        className={cn(
+          'relative w-full overflow-hidden rounded-2xl border border-white/[.08] bg-black shadow-[0_20px_60px_rgba(0,0,0,.55)]',
+          theater ? 'aspect-video max-h-[76vh]' : 'aspect-video',
+        )}
+      >
+        <VideoPlayer
+          key={movie.id}
+          movie={movie}
+          savedProgress={progress[movie.id]}
+          variant="desktop"
+          embedded
+          theater={theater}
+          seekRequest={seekReq}
+          onTimeTick={(t, d) => { setLiveTime(t); if (d > 0) setLiveDur(d) }}
+          onToggleTheater={toggleTheater}
+          onThumbUpdated={onThumbUpdated}
+          onEnded={handleEnded}
+          onProgress={onProgress}
+        />
+      </div>
+      <WatchStoryboardStrip
         movie={movie}
-        savedProgress={progress[movie.id]}
-        variant="desktop"
-        embedded
-        theater={theater}
-        onToggleTheater={toggleTheater}
-        onThumbUpdated={onThumbUpdated}
-        onEnded={handleEnded}
-        onProgress={onProgress}
+        currentTime={liveTime}
+        duration={liveDur || movie.duration || 0}
+        onSeek={(sec) => {
+          setLiveTime(sec)
+          setSeekReq({ time: sec, seq: Date.now() })
+        }}
       />
     </div>
   )
