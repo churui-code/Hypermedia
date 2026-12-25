@@ -93,4 +93,5 @@ npm run pack:portable -- --demo    # 便携版指向演示影库，方便本地�
 npm run demo:videos                # macOS 本地生成演示影库（不进 Git）
 ```
 
-> 详细目录整理规则可参考 [DIRECTORY_STRUCTURE.md](DIRECTORY_STRUCTURE.md)。
+> **开发者 / 交接维护必读**：完整架构设计、全量文件职责、26 个 HTTP API 契约、SQLite 表结构、播放器/转码内部机制及踩坑红线请直接查阅 **[PROJECT_HANDOVER.md](PROJECT_HANDOVER.md)**。
+> 详细硬盘目录整理规则可参考 [DIRECTORY_STRUCTURE.md](DIRECTORY_STRUCTURE.md)。
