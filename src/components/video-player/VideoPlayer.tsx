@@ -1079,15 +1079,19 @@ function PlayerOverlay({
 
 /* =====================================================================
    自绘进度条：
-   - 36px 触控热区、缓冲轨、映室红进度条、拖拽加粗；
-   - PC 端悬停进度条显示单帧画面预览 + 时间；
-   - PC 端按住进度条向上拖拽（≥24px）展开 5 帧连续胶片预览条，左右精调定位；
-   - 优先使用服务端 ffmpeg 雪碧图（单张 ~200KB，60fps 零延迟），未装 ffmpeg 时对 <150MB 原生 MP4 轻量本地抽帧兜底，4K 大文件绝不抢带宽。
+   - 移动端（variant === 'mobile'）：保持轻巧的 36px 触控热区 + 拖拽时间气泡，完全不受桌面端逻辑影响；
+   - PC 端（variant === 'desktop'）：
+     1) 悬停 / 横向拖拽（粗调）：整条对应全片时长，上方浮出 160×90 单帧预览 + 时间；
+     2) 按住向上拖拽（≥24px）进入「精确寻帧模式（YouTube / 剪映式局部放大时间轴）」：
+        以当前位置为锚点放大时间比例尺（每拖 128px 仅微调 1 帧步长），铺满播放器宽度的连续胶片在正中固定红色准星下像素级平滑滚动；
+        松手精准跳转至准星时间；向下拖回进度条平滑退回粗调。
    ===================================================================== */
 
 const CLIENT_FALLBACK_MAX_BYTES = 150 * 1024 * 1024
 const PULL_UP_EXPAND_PX = 24
 const PULL_UP_COLLAPSE_PX = -8
+const FINE_TILE_W = 128
+const FINE_TILE_H = 72
 
 interface ScrubBarProps {
   movie: Movie
@@ -1106,9 +1110,14 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
   const barRef = useRef<HTMLDivElement>(null)
   const dragging = useRef(false)
   const startYRef = useRef(0)
+  const fineModeRef = useRef(false)
+  const anchorXRef = useRef(0)
+  const anchorTimeRef = useRef(0)
+  const currentScrubRef = useRef(0)
 
   const [hoverTime, setHoverTime] = useState<number | null>(null)
   const [filmstripOpen, setFilmstripOpen] = useState(false)
+  const [barWidth, setBarWidth] = useState(720)
   const [storyboard, setStoryboard] = useState<StoryboardMeta | null>(null)
 
   // 无 ffmpeg 时对中小体积原生 MP4 的单路轻量前端抽帧缓存（4K 大文件不启用，避免抢带宽）
@@ -1251,8 +1260,14 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
     }
   }, [movie, duration])
 
-  const quantStep = duration > 0 ? Math.max(1, Math.min(15, Math.round(duration / 48))) : 2
-  const quantize = useCallback((sec: number) => Math.max(0, Math.round(sec / quantStep) * quantStep), [quantStep])
+  // 精确胶片条每格代表的秒数（雪碧图就绪时对齐其帧间隔；否则按片长自适应 2~10 秒/格）
+  const fineStepSec = storyboard?.ready && storyboard.interval
+    ? Math.max(1, Math.round(storyboard.interval))
+    : duration > 0
+      ? Math.max(2, Math.min(10, Math.round(duration / 60)))
+      : 5
+
+  const quantize = useCallback((sec: number) => Math.max(0, Math.round(sec / fineStepSec) * fineStepSec), [fineStepSec])
 
   const requestClientSlots = useCallback((secs: number[]) => {
     if (!allowClientFallback) return
@@ -1261,13 +1276,13 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
       const q = quantize(s)
       if (clientCacheRef.current.has(q) || clientQueueRef.current.includes(q)) continue
       clientQueueRef.current.push(q)
-      if (clientQueueRef.current.length > 8) clientQueueRef.current.shift()
+      if (clientQueueRef.current.length > 12) clientQueueRef.current.shift()
       added = true
     }
     if (added) pumpClientFrames()
   }, [allowClientFallback, quantize, pumpClientFrames])
 
-  const calc = (clientX: number, clientY: number) => {
+  const calcCoarse = (clientX: number, clientY: number) => {
     const el = barRef.current
     if (!el || !duration) return 0
     const r = el.getBoundingClientRect()
@@ -1277,40 +1292,74 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
     return ratio * duration
   }
 
+  const clampDur = (sec: number) => Math.max(0, Math.min(duration || 0, sec))
+
+  const requestVisibleFineSlots = (centerSec: number, widthPx: number) => {
+    const half = Math.ceil(widthPx / 2 / FINE_TILE_W) + 1
+    const base = Math.floor(centerSec / fineStepSec)
+    const slots: number[] = []
+    for (let k = base - half; k <= base + half; k++) {
+      const s = k * fineStepSec
+      if (s >= 0 && s <= duration) slots.push(s)
+    }
+    requestClientSlots(slots)
+  }
+
   const onDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!duration) return
     e.stopPropagation()
     dragging.current = true
     startYRef.current = e.clientY
+    fineModeRef.current = false
     setFilmstripOpen(false)
+    if (barRef.current) setBarWidth(barRef.current.clientWidth || 720)
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
-    const t = calc(e.clientX, e.clientY)
+    const t = calcCoarse(e.clientX, e.clientY)
+    currentScrubRef.current = t
     onScrubStart(t)
     requestClientSlots([t])
   }
 
   const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!duration) return
-    const t = calc(e.clientX, e.clientY)
     if (dragging.current) {
       e.stopPropagation()
-      onScrubMove(t)
       if (isDesktop) {
         const pullUp = startYRef.current - e.clientY
-        if (!filmstripOpen && pullUp >= PULL_UP_EXPAND_PX) {
+        // 进入局部放大精确模式：以当前时间和光标 X 为锚点切换比例尺
+        if (!fineModeRef.current && pullUp >= PULL_UP_EXPAND_PX) {
+          fineModeRef.current = true
+          anchorXRef.current = e.clientX
+          anchorTimeRef.current = currentScrubRef.current
+          const w = barRef.current?.clientWidth || barWidth
+          setBarWidth(w)
           setFilmstripOpen(true)
-        } else if (filmstripOpen && pullUp < PULL_UP_COLLAPSE_PX) {
+          requestVisibleFineSlots(currentScrubRef.current, w)
+        } else if (fineModeRef.current && pullUp < PULL_UP_COLLAPSE_PX) {
+          // 向下拉回进度条：退回粗调模式
+          fineModeRef.current = false
           setFilmstripOpen(false)
         }
-        if (pullUp >= PULL_UP_EXPAND_PX || filmstripOpen) {
-          requestClientSlots([-2, -1, 0, 1, 2].map((o) => Math.max(0, Math.min(duration, t + o * quantStep))))
-        } else {
-          requestClientSlots([t])
+
+        if (fineModeRef.current) {
+          // 局部放大比例尺：每横向移动 1 格宽度（128px）仅微调 fineStepSec 秒（相比全片粗调精细数十倍）
+          const dx = e.clientX - anchorXRef.current
+          const nextT = clampDur(anchorTimeRef.current + (dx / FINE_TILE_W) * fineStepSec)
+          currentScrubRef.current = nextT
+          onScrubMove(nextT)
+          requestVisibleFineSlots(nextT, barRef.current?.clientWidth || barWidth)
+          return
         }
       }
+
+      const t = calcCoarse(e.clientX, e.clientY)
+      currentScrubRef.current = t
+      onScrubMove(t)
+      if (isDesktop) requestClientSlots([t])
       return
     }
     if (isDesktop && e.pointerType === 'mouse') {
+      const t = calcCoarse(e.clientX, e.clientY)
       setHoverTime(t)
       requestClientSlots([t])
     }
@@ -1319,9 +1368,11 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
   const onUp = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!dragging.current) return
     e.stopPropagation()
+    const finalTime = fineModeRef.current ? currentScrubRef.current : calcCoarse(e.clientX, e.clientY)
     dragging.current = false
+    fineModeRef.current = false
     setFilmstripOpen(false)
-    onScrubEnd(calc(e.clientX, e.clientY))
+    onScrubEnd(finalTime)
   }
 
   const previewTime = scrubbing ? time : hoverTime
@@ -1355,12 +1406,22 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
     return <div className="h-full w-full bg-[#15171e]" />
   }
 
-  const filmstripSlots = filmstripOpen && previewTime !== null
-    ? [-2, -1, 0, 1, 2].map((offset) => ({
-        offset,
-        sec: Math.max(0, Math.min(duration, previewTime + offset * quantStep)),
-      }))
-    : []
+  // 计算连续可滚动胶片条的可见切片（以当前精确时间居中，像素级平滑位移）
+  const fineTiles = (() => {
+    if (!isDesktop || !scrubbing || !filmstripOpen || previewTime === null || duration <= 0) return []
+    const half = Math.ceil(barWidth / 2 / FINE_TILE_W) + 1
+    const exactIdx = previewTime / fineStepSec
+    const centerIdx = Math.floor(exactIdx)
+    const out: Array<{ key: number; sec: number; leftPx: number }> = []
+    for (let k = centerIdx - half; k <= centerIdx + half; k++) {
+      const sec = k * fineStepSec
+      if (sec < 0 || sec > duration + 0.01) continue
+      // 格子的左边缘相对准星中心的位置：当 exactIdx == k 时，该帧左缘刚好对齐准星
+      const leftPx = barWidth / 2 + (k - exactIdx) * FINE_TILE_W
+      out.push({ key: k, sec: Math.min(duration, sec), leftPx })
+    }
+    return out
+  })()
 
   return (
     <div
@@ -1378,41 +1439,55 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
       onPointerLeave={() => { if (!dragging.current) setHoverTime(null) }}
       className="relative flex h-9 cursor-pointer touch-none items-center select-none"
     >
-      {/* PC 向上拖拽展开：5 帧连续胶片预览条 */}
+      {/* PC 向上拖拽展开：YouTube / 剪映式全宽连续放大胶片时间轴 */}
       {isDesktop && scrubbing && filmstripOpen && previewTime !== null && (
         <div className="pointer-events-none absolute inset-x-0 bottom-[calc(100%+12px)] z-[15] flex flex-col items-center">
-          <div className="flex items-center gap-2 rounded-2xl border border-white/15 bg-[#12141a]/[.92] p-2 shadow-[0_18px_48px_rgba(0,0,0,.75)] backdrop-blur-md">
-            {filmstripSlots.map(({ offset, sec }) => {
-              const center = offset === 0
-              const w = center ? 148 : 116
-              const h = center ? 83 : 65
-              return (
+          {/* 正中准星精确时间标 */}
+          <div className="mb-1.5 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#15171f]/95 px-3 py-0.5 text-[12px] font-semibold tabular-nums text-white shadow-lg backdrop-blur-md">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#e50914]" />
+            <span>{fmtTime(previewTime)}</span>
+            <span className="text-[10.5px] font-normal text-white/55">精确寻帧</span>
+          </div>
+
+          {/* 铺满播放器宽度的连续滚动胶片窗口 */}
+          <div
+            className="relative w-full overflow-hidden rounded-xl border border-white/15 bg-[#0e1016]/95 shadow-[0_18px_50px_rgba(0,0,0,.8)] backdrop-blur-md"
+            style={{ height: FINE_TILE_H + 12 }}
+          >
+            {/* 连续胶片带（随精细时间像素级滚动） */}
+            <div className="relative h-full w-full">
+              {fineTiles.map(({ key, sec, leftPx }) => (
                 <div
-                  key={offset}
-                  className={cn(
-                    'relative overflow-hidden rounded-lg bg-black transition-all duration-150',
-                    center ? 'ring-2 ring-white shadow-lg' : 'opacity-70 ring-1 ring-white/10',
-                  )}
-                  style={{ width: w, height: h }}
+                  key={key}
+                  className="absolute top-[6px] overflow-hidden border-r border-black/60 bg-black"
+                  style={{ left: leftPx, width: FINE_TILE_W, height: FINE_TILE_H }}
                 >
-                  {hasFrameSource ? renderThumbContent(sec, w, h) : <div className="h-full w-full bg-[#1a1c24]" />}
-                  <span className={cn(
-                    'absolute bottom-1 left-1/2 -translate-x-1/2 rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums',
-                    center ? 'bg-[#e50914] text-white' : 'bg-black/75 text-white/85',
-                  )}>
+                  {hasFrameSource ? renderThumbContent(sec, FINE_TILE_W, FINE_TILE_H) : <div className="h-full w-full bg-[#1a1c24]" />}
+                  <span className="absolute bottom-1 left-1.5 rounded bg-black/70 px-1 py-px text-[9.5px] font-medium tabular-nums text-white/80">
                     {fmtTime(sec)}
                   </span>
                 </div>
-              )
-            })}
+              ))}
+            </div>
+
+            {/* 左右边缘渐隐暗幕，增强无限卷轴胶片感 */}
+            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-[#0e1016] to-transparent" />
+            <div aria-hidden className="pointer-events-none absolute inset-y-0 right-0 w-10 bg-gradient-to-l from-[#0e1016] to-transparent" />
+
+            {/* 正中固定红色播放头准星线 */}
+            <div aria-hidden className="pointer-events-none absolute inset-y-0 left-1/2 z-10 w-[2px] -translate-x-1/2 bg-[#e50914] shadow-[0_0_10px_rgba(229,9,20,.9)]">
+              <span className="absolute -top-0.5 left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 bg-[#f2f3f5]" />
+              <span className="absolute -bottom-0.5 left-1/2 h-2 w-2 -translate-x-1/2 rotate-45 bg-[#f2f3f5]" />
+            </div>
           </div>
-          <span className="mt-1.5 rounded-full bg-black/70 px-2.5 py-0.5 text-[11px] text-white/80 backdrop-blur-sm">
-            左右微调精确定位 · 松手跳转
+
+          <span className="mt-1 text-[10.5px] text-white/70 drop-shadow-[0_1px_3px_rgba(0,0,0,.9)]">
+            左右慢移精细微调（每格 {fineStepSec} 秒）· 下拉退回粗调 · 松手跳转
           </span>
         </div>
       )}
 
-      {/* PC 悬停或横向拖拽：单帧预览卡 + 时间（无画源或移动端则退化为紧凑时间气泡） */}
+      {/* PC 悬停或横向粗调拖拽：单帧预览卡 + 时间（无画源或移动端则退化为紧凑时间气泡） */}
       {!filmstripOpen && previewTime !== null && (isDesktop || scrubbing) && (
         isDesktop && hasFrameSource ? (
           <div
@@ -1427,7 +1502,7 @@ function ScrubBar({ movie, variant, time, duration, buffered, scrubbing, rotated
             </div>
             {scrubbing && (
               <span className="mt-1 text-[10.5px] text-white/75 drop-shadow-[0_1px_3px_rgba(0,0,0,.9)]">
-                ↑ 上拉展开多帧预览
+                ↑ 上拉进入精确寻帧
               </span>
             )}
           </div>
