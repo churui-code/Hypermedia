@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/progress.json
+data/organize-log.json
+data/.session-secret
+.DS_Store
+*.log
+demo/
+*.tsbuildinfo
+.zcode/
+.workbuddy-ai/

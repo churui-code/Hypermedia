@@ -1,0 +1,847 @@
+#!/usr/bin/env node
+/**
+ * 局域网影片播放系统 —— 本地服务器
+ * 零外部依赖，仅使用 Node.js 内置模块。
+ *
+ * 职责：
+ *   1. 访问口令门禁（单共享口令 + 签名会话 Cookie，防止局域网内随意进入）
+ *   2. 提供静态 Web 页面（dist/，未构建时回退 public/）
+ *   3. 扫描本地影片目录，输出元数据与分类（/api/movies）
+ *   4. 以 HTTP Range 方式流式返回视频（/video/:id），支持拖动进度
+ *   5. 读写播放进度（/api/progress）
+ *
+ * 运行：node server.js
+ * 配置：优先读取 config.json，也可用环境变量覆盖。
+ */
+
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+// 优先托管 React 构建产物 dist/；未构建时回退到旧版 public/
+const DIST_DIR = path.join(ROOT, 'dist');
+const PUBLIC_DIR = fs.existsSync(path.join(DIST_DIR, 'index.html')) ? DIST_DIR : path.join(ROOT, 'public');
+
+// ---------------------------------------------------------------- 配置
+const fileConfig = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+})();
+
+// 支持数组（config.json）或字符串（环境变量，多目录用系统分隔符）
+const toDirList = (raw, fallback) => {
+  const v = raw || fallback;
+  return (Array.isArray(v) ? v : String(v).split(path.delimiter)).map((d) => path.resolve(ROOT, d)).filter(Boolean);
+};
+// 两个根目录：常规影库（一级文件夹 = 大类，按目录逐级浏览）和短视频（一律进短视频流）
+// 兼容旧字段：movieDirs 等价于 libraryDirs；环境变量 LIBRARY_DIRS / MOVIE_DIRS / SHORTS_DIRS
+// 默认指向 npm run demo:videos 生成的演示影库（demo/动漫、demo/影片、demo/短视频），接真实硬盘时在 config.json 里改掉
+const libraryDirs = toDirList(process.env.LIBRARY_DIRS || process.env.MOVIE_DIRS || fileConfig.libraryDirs || fileConfig.movieDirs, [path.join(ROOT, 'demo', '动漫'), path.join(ROOT, 'demo', '影片')]);
+const shortsDirs = toDirList(process.env.SHORTS_DIRS || fileConfig.shortsDirs, [path.join(ROOT, 'demo', '短视频')]);
+
+const CONFIG = {
+  port: Number(process.env.PORT || fileConfig.port || 8080),
+  libraryDirs,
+  shortsDirs,
+  movieDirs: libraryDirs,
+  scanDepth: Number(fileConfig.scanDepth || 6),
+  videoExts: new Set(
+    (fileConfig.videoExts || [
+      'mp4', 'm4v', 'webm', 'mov', 'ogv', 'ogg',
+      'mkv', 'avi', 'flv', 'wmv', 'ts', 'm2ts', 'rmvb', 'mpg', 'mpeg', '3gp',
+    ]).map((e) => e.toLowerCase())
+  ),
+  progressFile: path.join(ROOT, 'data', 'progress.json'),
+  metaFile: path.join(ROOT, 'data', 'metadata.json'),
+  // 访问口令：环境变量优先；设为空字符串则关闭门禁
+  accessPassword: process.env.FILMBOX_PASSWORD ?? (fileConfig.accessPassword ?? ''),
+};
+
+// ---------------------------------------------------------------- 访问口令与会话
+// 会话密钥持久化在 data/.session-secret（不进 Git），重启服务后已登录设备免重复输入
+const SECRET_FILE = path.join(ROOT, 'data', '.session-secret');
+const SESSION_COOKIE = 'filmbox_session';
+const SESSION_TTL = 30 * 24 * 60 * 60 * 1000; // 30 天
+const AUTH_ENABLED = CONFIG.accessPassword.length > 0;
+const PASSWORD_HASH = crypto.createHash('sha256').update(CONFIG.accessPassword).digest();
+
+const SESSION_SECRET = (() => {
+  try {
+    const saved = fs.readFileSync(SECRET_FILE, 'utf8').trim();
+    if (saved) return saved;
+  } catch { /* 首次运行 */ }
+  const secret = crypto.randomBytes(32).toString('hex');
+  fs.mkdirSync(path.dirname(SECRET_FILE), { recursive: true });
+  fs.writeFileSync(SECRET_FILE, secret, { mode: 0o600 });
+  return secret;
+})();
+
+function signSession(exp) {
+  const payload = Buffer.from(JSON.stringify({ v: 1, exp })).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function isAuthenticated(req) {
+  if (!AUTH_ENABLED) return true;
+  const cookie = String(req.headers.cookie || '');
+  const match = cookie.match(/(?:^|;\s*)filmbox_session=([^;]+)/);
+  if (!match) return false;
+  const token = decodeURIComponent(match[1]);
+  const dot = token.lastIndexOf('.');
+  if (dot < 1) return false;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return data.v === 1 && Number(data.exp) > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function checkPassword(input) {
+  const hash = crypto.createHash('sha256').update(String(input || '')).digest();
+  return crypto.timingSafeEqual(hash, PASSWORD_HASH);
+}
+
+function setSessionCookie(res, token, maxAgeSec) {
+  return `filmbox_session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSec}`;
+}
+
+// 简易失败限速：同一 IP 5 分钟内最多 8 次错误，防局域网爆破
+const failedAttempts = new Map();
+const FAIL_WINDOW = 5 * 60 * 1000;
+const FAIL_LIMIT = 8;
+
+function clientIP(req) {
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function tooManyFailures(ip) {
+  const now = Date.now();
+  const rec = failedAttempts.get(ip);
+  if (!rec || now - rec.start > FAIL_WINDOW) {
+    failedAttempts.set(ip, { start: now, count: 0 });
+    return false;
+  }
+  return rec.count >= FAIL_LIMIT;
+}
+
+function recordFailure(ip) {
+  const now = Date.now();
+  const rec = failedAttempts.get(ip);
+  if (!rec || now - rec.start > FAIL_WINDOW) failedAttempts.set(ip, { start: now, count: 1 });
+  else rec.count += 1;
+}
+
+function clearFailures(ip) {
+  failedAttempts.delete(ip);
+}
+
+// 浏览器可原生播放的格式；其余格式在 UI 上标注「需转码」
+const NATIVE_PLAYABLE = new Set(['mp4', 'm4v', 'webm', 'ogv', 'ogg']);
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.ogv': 'video/ogg',
+  '.ogg': 'video/ogg',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.avi': 'video/x-msvideo',
+  '.flv': 'video/x-flv',
+  '.wmv': 'video/x-ms-wmv',
+  '.ts': 'video/mp2t',
+  '.rmvb': 'application/vnd.rn-realmedia-vbr',
+};
+
+function mimeOf(file) {
+  return MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+}
+
+// ---------------------------------------------------------------- 工具
+function hashId(str) {
+  return crypto.createHash('sha1').update(str).digest('hex').slice(0, 14);
+}
+
+function isInside(child, parent) {
+  const rel = path.relative(parent, child);
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes < 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+// ---------------------------------------------------------------- 示例数据
+// 当硬盘目录尚未放入影片时，用它展示完整界面与交互（Canvas 动画播放）。
+function durationText(sec) {
+  if (!sec || sec < 0) return '—';
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return h > 0 ? `${h}小时${String(m).padStart(2, '0')}分` : `${m}分钟`;
+}
+
+// ---------------------------------------------------------------- 目录扫描
+function inferCategory(name, relPath, size, allowShort = true) {
+  const s = `${relPath} ${name}`.toLowerCase();
+  if (/(s\d{1,2}e\d{1,2}|第\s*\d+\s*集|episode|season|季|全集)/.test(s)) return '剧集';
+  if (/(纪录片|documentary|record|bbc|natgeo|国家地理)/.test(s)) return '纪录片';
+  if (/(动画|动漫|anime|cartoon|animation|children|儿童)/.test(s)) return '动画';
+  if (allowShort && size < 120 * 1024 ** 2) return '短视频';
+  return '电影';
+}
+
+function inferGenres(name, relPath) {
+  const s = `${relPath} ${name}`.toLowerCase();
+  const table = [
+    ['科幻', ['科幻', 'sci-fi', 'scifi', 'star', 'future']],
+    ['喜剧', ['喜剧', 'comedy', '搞笑', '爆笑']],
+    ['动作', ['动作', 'action', '功夫', '武打']],
+    ['爱情', ['爱情', 'love', 'romance', '恋']],
+    ['悬疑', ['悬疑', '推理', 'mystery', 'detective']],
+    ['恐怖', ['恐怖', '惊悚', 'horror', 'thriller']],
+    ['动画', ['动画', '动漫', 'anime', 'cartoon']],
+    ['纪录片', ['纪录', 'documentary']],
+  ];
+  const hits = table.filter(([, kws]) => kws.some((k) => s.includes(k))).map(([g]) => g);
+  return hits.length ? hits.slice(0, 3) : ['其他'];
+}
+
+// ---------------------------------------------------------------- 标准媒体库解析
+// 标准结构：类型/片名 (年份)/[Season 01/]片名 - S01E01.mp4
+// 只要第一级目录命中类型别名，就按层级解析，不再靠关键词猜。
+const CATEGORY_ALIASES = {
+  '电影': '电影', 'movies': '电影', 'movie': '电影', 'films': '电影', 'film': '电影',
+  '电视剧': '剧集', '剧集': '剧集', 'tv': '剧集', 'tvshows': '剧集', 'series': '剧集', 'drama': '剧集',
+  '纪录片': '纪录片', '纪录': '纪录片', 'documentary': '纪录片', 'documentaries': '纪录片',
+  '动画': '动画', '动漫': '动画', 'anime': '动画', 'cartoon': '动画', 'animation': '动画',
+  '短视频': '短视频', '短片': '短视频', 'shorts': '短视频',
+};
+
+function parseYear(name) {
+  const m = String(name).match(/[\(（]?\s*(\d{4})\s*[\)）]?\s*$/);
+  if (m) {
+    const y = Number(m[1]);
+    if (y >= 1900 && y <= new Date().getFullYear() + 2) {
+      return { year: y, title: String(name).slice(0, m.index).replace(/[\(（\)）\s]+$/, '').trim() };
+    }
+  }
+  return { year: null, title: String(name).trim() };
+}
+
+function parseSeasonEpisode(...parts) {
+  const s = parts.join(' ');
+  let m = s.match(/S\s*(\d{1,2})\s*E\s*(\d{1,2})/i);
+  if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+  m = s.match(/第\s*(\d+)\s*集/i);
+  if (m) return { season: 1, episode: Number(m[1]) };
+  return null;
+}
+
+/** 文件名本身是不是「第N集 / S01E01 / EP01 / 纯数字」这类集数标记 */
+function isEpisodeName(base) {
+  return /^\s*(第\s*\d+\s*[集话]|s\d{1,2}\s*e\d{1,3}|ep?\d{1,3}|\d{1,4})\s*$/i.test(base)
+    || /^第\s*\d+\s*[集话]/.test(base) || /s\d{1,2}\s*e\d{1,3}/i.test(base);
+}
+
+function parseStandardMeta(rel, fileName) {
+  const parts = rel.split(/[\\/]/);
+  const category = CATEGORY_ALIASES[parts[0]] || CATEGORY_ALIASES[parts[0].toLowerCase()];
+  if (!category) return null;
+  const workFolder = parts[1] || '';
+  const seasonFolder = parts[2] || '';
+  const { title: workTitle, year } = parseYear(workFolder);
+  const fileBase = path.basename(fileName, path.extname(fileName)).replace(/[._]+/g, ' ').trim();
+  let title = workTitle;
+  let season = null;
+  let episode = null;
+
+  if (category === '剧集' || isEpisodeName(fileBase)) {
+    const ep = parseSeasonEpisode(fileBase, seasonFolder) || (fileBase.match(/^(?:ep?)?(\d{1,3})$/i) ? { season: 1, episode: Number(RegExp.$1) } : null);
+    season = ep?.season ?? null;
+    episode = ep?.episode ?? null;
+    // 文件名若含片名则用文件名（老友记 - S01E01.mp4），否则用剧名目录
+    const fromFile = parseYear(fileBase.replace(/\s*S\s*\d{1,2}\s*E\s*\d{1,2}.*$/i, '').replace(/[\s\-–—]+$/, '').trim());
+    if (fromFile.title && fromFile.title.length >= 2) {
+      title = fromFile.title;
+      if (!year && fromFile.year) year = fromFile.year;
+    } else if (!title) {
+      title = fileBase.replace(/\s*S\s*\d{1,2}\s*E\s*\d{1,2}.*$/i, '').trim();
+    }
+  } else if (!title || /^(0?1|video|movie|影片|视频|新建文件夹)$/i.test(title)) {
+    title = fileBase;
+  }
+  return { category, title: title || fileBase, year, season, episode };
+}
+
+const PALETTE = [
+  ['#16233b', '#4b6ea8'], ['#2b1d3a', '#7a4fa0'], ['#123a30', '#3f8f6b'],
+  ['#3a2118', '#a86b45'], ['#1e2f3a', '#4a849c'], ['#3a1f2e', '#a8506f'],
+];
+
+function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
+  if (depth < 0) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      scanMovieDir(full, depth - 1, results, baseDir, metadata, opts);
+    } else if (entry.isFile() && CONFIG.videoExts.has(path.extname(entry.name).slice(1).toLowerCase())) {
+      let stat;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        continue;
+      }
+      const rel = path.relative(baseDir, full);
+      const ext = path.extname(entry.name).slice(1).toLowerCase();
+      const fileBase = path.basename(entry.name, path.extname(entry.name)).replace(/[._]+/g, ' ').trim();
+      const std = parseStandardMeta(rel, entry.name);
+      // 标题：标准结构按层级；否则文件名（去掉末尾年份）；文件名只是集数标记（第01集 / S01E01）时用所在文件夹名当片名
+      const parsedFile = parseYear(fileBase);
+      let title = std?.title || parsedFile.title || fileBase;
+      const category = opts.forceCategory || std?.category || inferCategory(fileBase, rel, stat.size, !!opts.allowShortBySize);
+      // 年份只认目录名 / 文件名里写的，不拿文件创建时间冒充
+      const year = std?.year || parsedFile.year || null;
+      let season = std?.season ?? null;
+      let episode = std?.episode ?? null;
+      if (!std && isEpisodeName(fileBase)) {
+        const folder = path.basename(path.dirname(rel));
+        if (folder && folder !== rel) {
+          title = folder;
+          const ep = parseSeasonEpisode(fileBase) || (fileBase.match(/^(?:ep?)?(\d{1,3})$/i) ? { season: 1, episode: Number(RegExp.$1) } : null);
+          season = ep?.season ?? 1; episode = ep?.episode ?? null;
+        }
+      }
+      const estDuration = Math.round(stat.size / (category === '短视频' ? 500000 : 700000));
+      const palette = PALETTE[hashId(rel).charCodeAt(0) % PALETTE.length];
+      const desc = season && episode
+        ? `第 ${season} 季 · 第 ${episode} 集`
+        : '来自本地硬盘的影片';
+      // 演员信息：优先按相对路径精确匹配，退化到按文件名匹配
+      const metaKey = rel.split(path.sep).join('/');
+      const actors = metadata[metaKey]?.actors || metadata[path.basename(metaKey)]?.actors || [];
+      results.push({
+        id: hashId(rel),
+        title,
+        original: '',
+        year,
+        season,
+        episode,
+        actors,
+        category,
+        genres: std ? inferGenres(title, '') : inferGenres(fileBase, rel),
+        duration: estDuration,
+        // 时长是按文件大小估的，估出来不到一分钟就不显示，免得出现「0分钟」
+        durationText: estDuration >= 60 ? durationText(estDuration) : '',
+        size: stat.size,
+        sizeText: formatBytes(stat.size),
+        format: ext,
+        resolution: '—',
+        rating: null,
+        emoji: { '电影': '🎬', '剧集': '📺', '动画': '🎨', '纪录片': '🌍', '短视频': '⚡' }[category] || '🎞️',
+        colors: palette,
+        desc,
+        demo: false,
+        playable: NATIVE_PLAYABLE.has(ext),
+        path: full,
+        addedAt: stat.mtimeMs,
+        // 目录浏览用：所在根目录序号、根内相对路径、所在文件夹
+        root: opts.root ?? null,
+        rel: metaKey,
+        dir: path.dirname(metaKey) === '.' ? '' : path.dirname(metaKey),
+        // 按约定：根目录下第二层文件夹 = 来源（片商 / 分类 / 作者 / 其他）
+        studio: metaKey.includes('/') ? metaKey.split('/')[0] : null,
+      });
+    }
+  }
+}
+
+function readMetadata() {
+  try {
+    return JSON.parse(fs.readFileSync(CONFIG.metaFile, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+/** 根目录列表：常规影库在前，短视频在后；id 就是序号，目录浏览接口用它定位 */
+function libraryRoots() {
+  return [
+    ...CONFIG.libraryDirs.map((dir, i) => ({ id: i, kind: 'library', dir })),
+    ...CONFIG.shortsDirs.map((dir, i) => ({ id: CONFIG.libraryDirs.length + i, kind: 'shorts', dir })),
+  ];
+}
+
+function scanAllMovies() {
+  const results = [];
+  const seen = new Set();
+  const metadata = readMetadata();
+  for (const root of libraryRoots()) {
+    if (!fs.existsSync(root.dir)) continue;
+    scanMovieDir(root.dir, CONFIG.scanDepth, results, root.dir, metadata, {
+      root: root.id, forceCategory: root.kind === 'shorts' ? '短视频' : null,
+    });
+  }
+  // 去重
+  const unique = results.filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)));
+  return groupCollections(unique);
+}
+
+/** 集数标记 → 「第 N 集」/「S1E1」；纯数字当集号；其它用文件名 */
+function episodeLabel(base) {
+  let m = base.match(/^第\s*(\d+)\s*[集话]/);
+  if (m) return { label: `第 ${Number(m[1])} 集`, season: 1, episode: Number(m[1]) };
+  m = base.match(/S\s*(\d{1,2})\s*E\s*(\d{1,3})/i);
+  if (m) return { label: `S${Number(m[1])}E${Number(m[2])}`, season: Number(m[1]), episode: Number(m[2]) };
+  m = base.match(/^(?:ep?|EP)\s*(\d{1,3})$/i);
+  if (m) return { label: `第 ${Number(m[1])} 集`, season: 1, episode: Number(m[1]) };
+  m = base.match(/^(\d{1,4})$/);
+  if (m) return { label: `第 ${Number(m[1])} 集`, season: 1, episode: Number(m[1]) };
+  return { label: base, season: null, episode: null };
+}
+
+/**
+ * 合集 / 多集（按目录约定）：一个文件夹里直接放着多个视频 = 同一部作品的多集。
+ * 该文件夹合成一条作品（id 取自文件夹路径），各视频成为它的分集（各自保留 id 用于播放和记进度），
+ * 并标记 parentId 以便首页牌堆 / 搜索 / 继续观看只显示作品本身。
+ * 根目录下一层文件夹（来源层）里的多个视频是各自独立的片，不合并。
+ */
+function groupCollections(list) {
+  const byDir = new Map();
+  for (const m of list) {
+    if (!m.dir) continue; // dir 是根内相对文件夹；深度 ≥ 2（根/来源/合集文件夹）才可能是合集
+    const depth = m.dir.split('/').length;
+    if (depth < 2) continue;
+    if (!byDir.has(m.dir)) byDir.set(m.dir, []);
+    byDir.get(m.dir).push(m);
+  }
+  const collate = new Intl.Collator('zh-CN', { numeric: true });
+  const children = new Set();
+  for (const [dir, files] of byDir) {
+    if (files.length < 2) continue;
+    files.sort((a, b) => collate.compare(path.basename(a.rel), path.basename(b.rel)));
+    const title = path.basename(dir);
+    const episodes = files.map((f) => {
+      children.add(f.id);
+      const parsed = parseYear(path.basename(f.rel, path.extname(f.rel)).replace(/[._]+/g, ' ').trim());
+      const lab = episodeLabel(parsed.title);
+      return {
+        id: f.id, title: parsed.title, label: lab.label, season: lab.season, episode: lab.episode,
+        format: f.format, playable: f.playable, size: f.size, sizeText: f.sizeText,
+        duration: f.duration, durationText: f.durationText, rel: f.rel,
+      };
+    });
+    const first = files[0];
+    const anyPlayable = files.some((f) => f.playable);
+    list.push({
+      id: hashId(`collection:${first.root}:${dir}`),
+      title,
+      original: '',
+      year: files.map((f) => f.year).find((y) => y) ?? null,
+      season: null,
+      episode: null,
+      actors: [],
+      category: first.category === '短视频' ? '短视频' : '剧集',
+      genres: first.genres,
+      duration: files.reduce((n, f) => n + (f.duration || 0), 0),
+      durationText: files.reduce((n, f) => n + (f.duration || 0), 0) >= 60 ? durationText(files.reduce((n, f) => n + (f.duration || 0), 0)) : '',
+      size: files.reduce((n, f) => n + f.size, 0),
+      sizeText: formatBytes(files.reduce((n, f) => n + f.size, 0)),
+      format: first.format,
+      resolution: '—',
+      rating: null,
+      emoji: '📺',
+      colors: first.colors,
+      desc: `共 ${files.length} 集`,
+      demo: false,
+      playable: anyPlayable,
+      path: anyPlayable ? (files.find((f) => f.playable) || first).path : null,
+      addedAt: Math.max(...files.map((f) => f.addedAt)),
+      root: first.root,
+      rel: dir,
+      dir,
+      studio: first.studio,
+      episodes,
+      parentId: null,
+    });
+  }
+  for (const m of list) if (children.has(m.id)) m.parentId = hashId(`collection:${m.root}:${m.dir}`);
+  return list;
+}
+
+// ---------------------------------------------------------------- 进度存储
+function readProgress() {
+  try {
+    return JSON.parse(fs.readFileSync(CONFIG.progressFile, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function writeProgress(data) {
+  fs.mkdirSync(path.dirname(CONFIG.progressFile), { recursive: true });
+  const tmp = CONFIG.progressFile + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmp, CONFIG.progressFile);
+}
+
+// ---------------------------------------------------------------- HTTP 响应
+function sendJson(res, data, status = 200) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+// 根据访问来源判断客户端类型：desktop / tablet / mobile
+// 服务端下发，前端据此选择不同布局，而非靠 CSS 媒体查询折同一套页面
+function detectClient(req, url) {
+  const override = url.searchParams.get('client');
+  if (override === 'desktop' || override === 'tablet' || override === 'mobile') return override;
+  const ua = String(req.headers['user-agent'] || '').toLowerCase();
+  const chMobile = String(req.headers['sec-ch-ua-mobile'] || '');
+  if (chMobile === '?1') return 'mobile';
+  if (/ipad|tablet|playbook|silk/.test(ua) || (/android/.test(ua) && !/mobile/.test(ua))) return 'tablet';
+  if (/iphone|ipod|android|windows phone|blackberry|opera mini|iemobile|mobile/.test(ua)) return 'mobile';
+  return 'desktop';
+}
+
+// 向 index.html 注入设备与鉴权标记，让前端首屏即按对应布局渲染，避免闪烁
+function sendIndex(res, indexFull, client, authenticated) {
+  let html = fs.readFileSync(indexFull, 'utf8');
+  const flag = `<script>window.__CLIENT__=${JSON.stringify(client)};window.__AUTH__=${authenticated ? 'true' : 'false'};</script>`;
+  html = html.replace('</head>', `  ${flag}\n</head>`);
+  html = html.replace('<html ', `<html data-client="${client}" `);
+  const buf = Buffer.from(html, 'utf8');
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': buf.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(buf);
+}
+
+function serveStatic(req, res, urlPath, url, authenticated) {
+  let rel = decodeURIComponent(urlPath);
+  if (rel === '/' || rel === '') rel = '/index.html';
+  const full = path.resolve(PUBLIC_DIR, '.' + rel);
+  if (!isInside(full, PUBLIC_DIR) && full !== PUBLIC_DIR) {
+    res.writeHead(403);
+    return res.end('Forbidden');
+  }
+  fs.stat(full, (err, stat) => {
+    // SPA 回退：无扩展名的路径返回 index.html
+    if (err || !stat.isFile()) {
+      if (!path.extname(rel) || rel === '/index.html') {
+        const indexFull = path.join(PUBLIC_DIR, 'index.html');
+        if (fs.existsSync(indexFull)) {
+          return sendIndex(res, indexFull, detectClient(req, url), authenticated);
+        }
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('404 Not Found');
+    }
+    if (path.basename(full) === 'index.html') {
+      return sendIndex(res, full, detectClient(req, url), authenticated);
+    }
+    res.writeHead(200, {
+      'Content-Type': mimeOf(full),
+      'Content-Length': stat.size,
+      // 带 hash 的静态资源可长缓存，其余 no-cache
+      'Cache-Control': rel.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+    });
+    fs.createReadStream(full).pipe(res);
+  });
+}
+
+function serveVideo(req, res, id) {
+  // 硬盘没有这部片时，再找演示片库（演示片有真实文件才能播）
+  const movie = scanAllMovies().find((m) => m.id === id);
+  if (!movie || !movie.path || !fs.existsSync(movie.path)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('影片不存在');
+  }
+  const stat = fs.statSync(movie.path);
+  const range = req.headers.range;
+  const headers = {
+    'Accept-Ranges': 'bytes',
+    'Content-Type': mimeOf(movie.path),
+    'Cache-Control': 'no-cache',
+  };
+
+  if (!range) {
+    res.writeHead(200, { ...headers, 'Content-Length': stat.size });
+    return fs.createReadStream(movie.path).pipe(res);
+  }
+
+  const match = /bytes=(\d*)-(\d*)/.exec(range);
+  if (!match) {
+    res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
+    return res.end();
+  }
+  let start = match[1] ? parseInt(match[1], 10) : 0;
+  let end = match[2] ? parseInt(match[2], 10) : stat.size - 1;
+  if (Number.isNaN(start)) start = 0;
+  if (Number.isNaN(end) || end >= stat.size) end = stat.size - 1;
+  if (start >= stat.size || start > end) {
+    res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
+    return res.end();
+  }
+  const chunk = end - start + 1;
+  res.writeHead(206, {
+    ...headers,
+    'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+    'Content-Length': chunk,
+  });
+  fs.createReadStream(movie.path, { start, end }).pipe(res);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 1e6) reject(new Error('请求体过大'));
+    });
+    req.on('end', () => resolve(body));
+    req.on('error', reject);
+  });
+}
+
+/** 局域网 IPv4：去掉链路本地（169.254）和基准测试段（198.18/15，常见于代理软件 TUN 的假 IP），私网地址排前面 */
+function localIPs() {
+  const out = [];
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const iface of list || []) {
+      if (iface.family !== 'IPv4' || iface.internal) continue;
+      const ip = iface.address;
+      if (ip.startsWith('169.254.') || /^198\.(18|19)\./.test(ip)) continue;
+      out.push(ip);
+    }
+  }
+  const rank = (ip) => (ip.startsWith('192.168.') ? 0 : /^10\./.test(ip) ? 1 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3);
+  return out.sort((a, b) => rank(a) - rank(b));
+}
+
+/** 给前端用的局域网访问地址列表 */
+function lanUrls() {
+  return localIPs().map((ip) => `http://${ip}:${CONFIG.port}`);
+}
+
+// ---------------------------------------------------------------- 服务器
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const p = url.pathname;
+
+  try {
+    const authed = isAuthenticated(req);
+
+    // 登录 / 会话 / 登出：公开端点
+    if (p === '/api/session' && req.method === 'GET') {
+      return sendJson(res, { authenticated: authed, passwordRequired: AUTH_ENABLED });
+    }
+
+    if (p === '/api/login' && req.method === 'POST') {
+      const ip = clientIP(req);
+      if (tooManyFailures(ip)) {
+        return sendJson(res, { error: '尝试次数过多，请 5 分钟后再试' }, 429);
+      }
+      let password = '';
+      try {
+        password = JSON.parse(await readBody(req) || '{}').password;
+      } catch { /* 非法 JSON 视为错误口令 */ }
+      if (!checkPassword(password)) {
+        recordFailure(ip);
+        return sendJson(res, { error: '访问口令不正确' }, 401);
+      }
+      clearFailures(ip);
+      res.setHeader('Set-Cookie', setSessionCookie(res, signSession(Date.now() + SESSION_TTL), Math.ceil(SESSION_TTL / 1000)));
+      return sendJson(res, { ok: true });
+    }
+
+    if (p === '/api/logout' && req.method === 'POST') {
+      res.setHeader('Set-Cookie', setSessionCookie(res, '', 0));
+      return sendJson(res, { ok: true });
+    }
+
+    // 构建产物（JS/CSS）不含隐私数据，放行以便未登录时渲染口令页；
+    // API、视频流与页面本身一律要求有效会话
+    const isBuildAsset = p.startsWith('/assets/') && (req.method === 'GET' || req.method === 'HEAD');
+    if (!authed && !isBuildAsset) {
+      const isDataRoute = p.startsWith('/api/') || p.startsWith('/video/');
+      const wantsPage = !isDataRoute && (req.method === 'GET' || req.method === 'HEAD') &&
+        (String(req.headers.accept || '').includes('text/html') || !path.extname(p));
+      const indexFull = path.join(PUBLIC_DIR, 'index.html');
+      if (wantsPage && fs.existsSync(indexFull)) {
+        return sendIndex(res, indexFull, detectClient(req, url), false);
+      }
+      return sendJson(res, { error: '需要访问口令' }, 401);
+    }
+
+    if (p === '/api/movies' && req.method === 'GET') {
+      const movies = scanAllMovies();
+      // 根目录（或其上级）里有 .demo-library 标记 = 用的是生成的演示影库
+      const isDemo = libraryRoots().some((r) => fs.existsSync(path.join(r.dir, '.demo-library')) || fs.existsSync(path.join(path.dirname(r.dir), '.demo-library')));
+      const categories = ['全部', ...new Set(movies.map((m) => m.category))];
+      const actors = [...new Set(movies.flatMap((m) => m.actors || []))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+      const roots = libraryRoots().filter((r) => fs.existsSync(r.dir));
+      return sendJson(res, {
+        movies: movies.map(({ path: _p, ...m }) => m),
+        roots: roots.map((r) => ({ id: r.id, kind: r.kind, name: path.basename(r.dir) || r.dir })),
+        // 每个根目录下的一级文件夹（首页「影库目录」直接列这些）
+        folders: roots.map((r) => ({
+          root: r.id,
+          entries: fs.readdirSync(r.dir, { withFileTypes: true })
+            .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+            .map((e) => {
+              let count = 0;
+              try { count = fs.readdirSync(path.join(r.dir, e.name)).filter((n) => !n.startsWith('.')).length; } catch { /* 忽略 */ }
+              return { name: e.name, rel: e.name, count };
+            })
+            .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+        })),
+        categories,
+        actors,
+        source: isDemo ? 'demo' : 'disk',
+        movieDirs: CONFIG.movieDirs,
+        total: movies.length,
+        lanUrls: lanUrls(),
+      });
+    }
+
+    // 目录浏览：不带参数返回根目录列表；带 root（序号）和 path（根内相对路径）返回该文件夹下的子文件夹和视频
+    if (p === '/api/browse' && req.method === 'GET') {
+      const roots = libraryRoots().filter((r) => fs.existsSync(r.dir));
+      const rootId = url.searchParams.get('root');
+      if (rootId === null) {
+        return sendJson(res, { roots: roots.map((r) => ({ id: r.id, kind: r.kind, name: path.basename(r.dir) || r.dir })) });
+      }
+      const root = roots.find((r) => String(r.id) === rootId);
+      if (!root) return sendJson(res, { error: '根目录不存在' }, 404);
+      const relDir = (url.searchParams.get('path') || '').replace(/^[/\\]+/, '');
+      const full = path.resolve(root.dir, relDir);
+      if (!isInside(full, root.dir) && full !== root.dir) return sendJson(res, { error: '路径越界' }, 403);
+      const entries = [];
+      for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+        if (entry.name.startsWith('.')) continue;
+        const child = path.join(full, entry.name);
+        const rel = path.relative(root.dir, child).split(path.sep).join('/');
+        if (entry.isDirectory()) {
+          let count = 0;
+          try { count = fs.readdirSync(child).filter((n) => !n.startsWith('.')).length; } catch { /* 忽略 */ }
+          entries.push({ name: entry.name, kind: 'dir', rel, count });
+        } else if (entry.isFile() && CONFIG.videoExts.has(path.extname(entry.name).slice(1).toLowerCase())) {
+          entries.push({ name: entry.name, kind: 'video', rel, movieId: hashId(rel) });
+        }
+      }
+      // 文件夹在前；名字按自然顺序排（第2集排在第10集前面）
+      const collate = new Intl.Collator('zh-CN', { numeric: true });
+      entries.sort((a, b) => (a.kind === b.kind ? collate.compare(a.name, b.name) : a.kind === 'dir' ? -1 : 1));
+      return sendJson(res, { root: { id: root.id, kind: root.kind, name: path.basename(root.dir) || root.dir }, path: relDir, entries });
+    }
+
+    if (p === '/api/progress' && req.method === 'GET') {
+      return sendJson(res, readProgress());
+    }
+
+    if (p === '/api/progress' && req.method === 'POST') {
+      const raw = await readBody(req);
+      const payload = JSON.parse(raw || '{}');
+      const all = readProgress();
+      if (!payload.id) {
+        // 不带 id：清空全部播放记录（前端「清除播放记录」）
+        writeProgress({});
+        return sendJson(res, { ok: true, progress: {} });
+      }
+      {
+        // 带 id：写入单条进度
+        const prev = all[payload.id] || {};
+        all[payload.id] = {
+          position: Number(payload.position) || 0,
+          duration: Number(payload.duration) || prev.duration || 0,
+          completed: Boolean(payload.completed),
+          updatedAt: Date.now(),
+          title: payload.title || prev.title || '',
+        };
+        writeProgress(all);
+      }
+      return sendJson(res, { ok: true, progress: all[payload.id] });
+    }
+
+    if (p.startsWith('/video/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      return serveVideo(req, res, decodeURIComponent(p.slice('/video/'.length)));
+    }
+
+    if (p === '/api/health') {
+      return sendJson(res, { ok: true, time: Date.now() });
+    }
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      return serveStatic(req, res, p, url, authed);
+    }
+
+    res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Method Not Allowed');
+  } catch (err) {
+    console.error('[错误]', err);
+    if (!res.headersSent) sendJson(res, { error: String(err.message || err) }, 500);
+    else res.end();
+  }
+});
+
+server.listen(CONFIG.port, '0.0.0.0', () => {
+  const count = scanAllMovies().length;
+  console.log('\n  影片盒子已启动');
+  console.log('  ─────────────────────────────────────────');
+  console.log(`  本机访问：   http://localhost:${CONFIG.port}`);
+  for (const ip of localIPs()) console.log(`  局域网访问： http://${ip}:${CONFIG.port}`);
+  console.log(`  影片目录：   ${CONFIG.movieDirs.join(', ')}`);
+  console.log(`  扫描结果：   ${count > 0 ? `${count} 部影片` : '未发现影片（在 config.json 里把 libraryDirs / shortsDirs 指向你的目录，或运行 npm run demo:videos 生成演示影库）'}`);
+  if (AUTH_ENABLED) {
+    console.log(`  访问口令：   ${CONFIG.accessPassword}${CONFIG.accessPassword === 'filmbox' ? '  ← 默认口令，请在 config.json 修改' : ''}`);
+  } else {
+    console.log('  访问口令：   未启用（config.json 的 accessPassword 为空）');
+  }
+  console.log('  停止服务：   Ctrl + C\n');
+});

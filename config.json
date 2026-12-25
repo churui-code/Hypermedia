@@ -1,0 +1,30 @@
+{
+  "port": 8080,
+  "libraryDirs": [
+    "./demo/动漫",
+    "./demo/影片"
+  ],
+  "shortsDirs": [
+    "./demo/短视频"
+  ],
+  "scanDepth": 6,
+  "accessPassword": "filmbox",
+  "videoExts": [
+    "mp4",
+    "m4v",
+    "webm",
+    "mov",
+    "ogv",
+    "ogg",
+    "mkv",
+    "avi",
+    "flv",
+    "wmv",
+    "ts",
+    "m2ts",
+    "rmvb",
+    "mpg",
+    "mpeg",
+    "3gp"
+  ]
+}

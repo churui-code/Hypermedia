@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0d17" />
+  <title>影片盒子 · 家庭影库</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- 内联 SVG 图标库，避免外部依赖 -->
+  <svg style="display:none" aria-hidden="true">
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9a4 4 0 010 6M19.5 6a8 8 0 010 12"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l5 6M22 9l-5 6"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 010 12h-3"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5"/><path d="M20 9H10a6 6 0 000 12h3"/></symbol>
+    <symbol id="i-replay" viewBox="0 0 24 24"><path d="M3 12a9 9 0 109-9"/><path d="M3 4v5h5"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17l-5.6 3.2 1.1-6.2L3 9.6l6.2-.9z"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16M7 12h10M10 19h4"/></symbol>
+    <symbol id="i-speed" viewBox="0 0 24 24"><path d="M12 14l4-4"/><path d="M4.5 18a9 9 0 1115 0"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+  </svg>
+
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">▶</span>
+      <div class="brand-text"><strong>影片盒子</strong><small>HOME THEATER</small></div>
+    </div>
+    <div class="top-actions">
+      <label class="search-box">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <input id="searchInput" type="search" placeholder="搜索片名、类型…" autocomplete="off" />
+        <button id="clearSearch" class="clear-btn" type="button" aria-label="清除搜索" hidden>✕</button>
+      </label>
+      <div class="view-toggle" role="group" aria-label="视图切换">
+        <button id="gridViewBtn" class="active" type="button" aria-label="网格视图"><svg class="icon"><use href="#i-grid"/></svg></button>
+        <button id="listViewBtn" type="button" aria-label="列表视图"><svg class="icon"><use href="#i-list"/></svg></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 来源提示 -->
+    <div id="sourceTip" class="source-tip" hidden></div>
+
+    <!-- 继续观看 -->
+    <section id="continueSection" class="section" hidden>
+      <div class="section-title">
+        <h2><span class="title-bar"></span>继续观看</h2>
+        <button id="clearHistoryBtn" class="text-btn" type="button">清除记录</button>
+      </div>
+      <div id="continueRow" class="continue-row"></div>
+    </section>
+
+    <!-- 筛选栏 -->
+    <section class="section">
+      <div class="section-title">
+        <h2><span class="title-bar"></span>全部影片 <span id="movieCount" class="count-badge">0</span></h2>
+        <div class="sort-wrap">
+          <svg class="icon"><use href="#i-filter"/></svg>
+          <select id="sortSelect" aria-label="排序方式">
+            <option value="recent">最近添加</option>
+            <option value="title">片名 A–Z</option>
+            <option value="rating">评分最高</option>
+            <option value="size">文件最大</option>
+            <option value="year">上映年份</option>
+          </select>
+        </div>
+      </div>
+      <div id="categoryBar" class="category-bar"></div>
+      <div id="genreBar" class="genre-bar"></div>
+      <div id="actorBar" class="genre-bar actor-bar" hidden></div>
+    </section>
+
+    <!-- 影片列表 -->
+    <section class="section">
+      <div id="movieGrid" class="movie-grid"></div>
+      <div id="emptyState" class="empty-state" hidden>
+        <div class="empty-icon">🔍</div>
+        <h3>没有找到影片</h3>
+        <p>换个关键词或分类试试</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- 播放器弹窗 -->
+  <div id="playerModal" class="modal" hidden>
+    <div class="player-shell">
+      <div class="player-head">
+        <div class="player-title">
+          <strong id="playerTitle">—</strong>
+          <span id="playerMeta"></span>
+        </div>
+        <button id="closePlayer" class="icon-btn" type="button" aria-label="关闭播放器"><svg class="icon"><use href="#i-close"/></svg></button>
+      </div>
+
+      <div id="stage" class="stage">
+        <video id="videoEl" playsinline preload="metadata"></video>
+        <canvas id="demoCanvas" hidden></canvas>
+        <div id="centerPlay" class="center-play" type="button" aria-label="播放">
+          <svg class="icon"><use href="#i-play"/></svg>
+        </div>
+        <div id="playerLoading" class="player-loading" hidden><span></span></div>
+      </div>
+
+      <div class="controls">
+        <div id="seekBar" class="seek-bar" role="slider" aria-label="播放进度" tabindex="0">
+          <div class="seek-track">
+            <div id="seekBuffered" class="seek-buffered"></div>
+            <div id="seekPlayed" class="seek-played"></div>
+            <div id="seekThumb" class="seek-thumb"></div>
+          </div>
+        </div>
+        <div class="control-row">
+          <div class="control-left">
+            <button id="playBtn" class="ctrl-btn" type="button" aria-label="播放/暂停"><svg class="icon"><use href="#i-play"/></svg></button>
+            <button id="backBtn" class="ctrl-btn" type="button" aria-label="后退10秒"><svg class="icon"><use href="#i-back"/></svg></button>
+            <button id="forwardBtn" class="ctrl-btn" type="button" aria-label="前进10秒"><svg class="icon"><use href="#i-forward"/></svg></button>
+            <button id="muteBtn" class="ctrl-btn" type="button" aria-label="静音"><svg class="icon"><use href="#i-volume"/></svg></button>
+            <input id="volumeSlider" class="volume-slider" type="range" min="0" max="1" step="0.05" value="1" aria-label="音量" />
+            <span id="timeLabel" class="time-label">00:00 / 00:00</span>
+          </div>
+          <div class="control-right">
+            <button id="speedBtn" class="text-ctrl" type="button" aria-label="播放速度">1.0×</button>
+            <button id="fullscreenBtn" class="ctrl-btn" type="button" aria-label="全屏"><svg class="icon"><use href="#i-expand"/></svg></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 详情抽屉 -->
+  <div id="detailModal" class="modal detail-modal" hidden>
+    <div class="detail-card">
+      <button id="closeDetail" class="icon-btn detail-close" type="button" aria-label="关闭"><svg class="icon"><use href="#i-close"/></svg></button>
+      <div id="detailCover" class="detail-cover"></div>
+      <div class="detail-body">
+        <div class="detail-tags" id="detailTags"></div>
+        <h2 id="detailTitle">—</h2>
+        <p id="detailOriginal" class="detail-original"></p>
+        <div id="detailStats" class="detail-stats"></div>
+        <p id="detailDesc" class="detail-desc"></p>
+        <button id="detailPlayBtn" class="primary-btn"><svg class="icon"><use href="#i-play"/></svg> 立即播放</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
