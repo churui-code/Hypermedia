@@ -117,7 +117,7 @@ export function RenameDialog({
 
           <div className="mt-5 flex justify-end gap-2">
             <button type="button" onClick={onClose} disabled={busy}
-              className="h-10 rounded-full bg-m-glass px-5 text-[14px] font-medium text-m-fg-2 ring-1 ring-white/10 hover:bg-white/12 hover:text-m-fg">
+              className="h-10 rounded-full bg-m-glass px-5 text-[14px] font-medium text-m-fg-2 ring-1 ring-white/10 hover:bg-white/[.12] hover:text-m-fg">
               取消
             </button>
             <button type="submit" disabled={busy || !val.trim()}
@@ -211,7 +211,7 @@ export function NewFolderDialog({
 
           <div className="mt-5 flex justify-end gap-2">
             <button type="button" onClick={onClose} disabled={busy}
-              className="h-10 rounded-full bg-m-glass px-5 text-[14px] font-medium text-m-fg-2 ring-1 ring-white/10 hover:bg-white/12 hover:text-m-fg">
+              className="h-10 rounded-full bg-m-glass px-5 text-[14px] font-medium text-m-fg-2 ring-1 ring-white/10 hover:bg-white/[.12] hover:text-m-fg">
               取消
             </button>
             <button type="submit" disabled={busy || !name.trim()}
@@ -440,7 +440,7 @@ export function MoveDialog({
 
             <div className="flex items-center gap-2">
               <button type="button" onClick={onClose} disabled={busy}
-                className="h-10 rounded-full bg-m-glass px-4 text-[13.5px] font-medium text-m-fg-2 ring-1 ring-white/10 hover:bg-white/12 hover:text-m-fg">
+                className="h-10 rounded-full bg-m-glass px-4 text-[13.5px] font-medium text-m-fg-2 ring-1 ring-white/10 hover:bg-white/[.12] hover:text-m-fg">
                 取消
               </button>
               <button type="button" onClick={handleMove} disabled={!selected || busy}

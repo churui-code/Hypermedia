@@ -126,7 +126,7 @@ export function HomeView({
                     <button
                       type="button"
                       onClick={() => onDetail(featured)}
-                      className="inline-flex h-11 items-center gap-2 rounded-full bg-white/10 px-5 text-[14px] font-medium text-m-fg ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-white/16"
+                      className="inline-flex h-11 items-center gap-2 rounded-full bg-white/10 px-5 text-[14px] font-medium text-m-fg ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-white/[.16]"
                     >
                       <Info size={16} />详情
                     </button>
@@ -134,7 +134,7 @@ export function HomeView({
                       <button
                         type="button"
                         onClick={() => setPickIdx((i) => i + 1)}
-                        className="inline-flex h-11 items-center gap-2 rounded-full bg-white/[.07] px-5 text-[14px] font-medium text-m-fg-2 ring-1 ring-white/10 backdrop-blur-md transition-colors hover:bg-white/14 hover:text-m-fg"
+                        className="inline-flex h-11 items-center gap-2 rounded-full bg-white/[.07] px-5 text-[14px] font-medium text-m-fg-2 ring-1 ring-white/10 backdrop-blur-md transition-colors hover:bg-white/[.14] hover:text-m-fg"
                       >
                         <Shuffle size={15} />换一部
                       </button>
@@ -196,7 +196,7 @@ export function HomeView({
             note={`共 ${movies.filter((m) => !isHidden(m)).length} 部`}
             action={
               <button type="button" onClick={onOpenBrowse} className="inline-flex items-center gap-0.5 text-[13px] font-medium text-m-fg-2 transition-colors hover:text-m-fg">
-                进入片库<ChevronRight size={15} />
+                进入影库<ChevronRight size={15} />
               </button>
             }
           />
