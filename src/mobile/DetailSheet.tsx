@@ -185,8 +185,17 @@ function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags
             <p className="text-[13px] font-semibold tracking-[.01em] text-m-fg-3">同系列《{seriesName}》</p>
             <HRow className="pt-1.5">
               {siblings.map((x) => (
-                <button key={x.id} type="button" onClick={() => onDetail?.(x)} className="w-[168px] shrink-0 text-left text-m-fg">
-                  <Cover movie={x} kind="still" size="md" className="h-[95px] w-[168px] rounded-[10px]" />
+                <button key={x.id} type="button" onClick={() => onDetail?.(x)} className="w-[168px] shrink-0 text-left text-m-fg active:opacity-75">
+                  <span className="relative block h-[95px] w-[168px] overflow-hidden rounded-[10px] bg-m-surface ring-1 ring-white/[.07]">
+                    <PreviewVideo
+                      movie={x.episodes?.length ? episodeAsMovie(x, x.episodes[0]) : x}
+                      mode="frame"
+                      at={previewStart(x) * (x.duration || 1)}
+                      active
+                      noCover
+                      className="absolute inset-0 bg-transparent"
+                    />
+                  </span>
                   <span className="mt-2 block truncate text-[13px] font-medium leading-[1.4]">{x.title}</span>
                 </button>
               ))}

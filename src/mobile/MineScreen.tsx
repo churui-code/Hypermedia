@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Check, ChevronRight, CircleAlert, Clapperboard, FolderOpen, LogOut, RefreshCw, Sparkles, Trash2, Wifi } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, Clapperboard, Film, FolderOpen, LogOut, RefreshCw, Sparkles, Trash2, Wifi } from 'lucide-react'
 import { Switch } from '@/components/ui/switch'
 import { ApiError, clearMediaCache, fetchCacheStatus, updateLibraryDirs, warmMediaCache } from '@/lib/api'
 import { lanHost } from '@/lib/lan'
 import { cn } from '@/lib/utils'
 import type { CacheStatus, Movie, MovieResponse, ProgressItem, ProgressMap } from '@/types'
-import { Cover } from '@/components/Cover'
-import { continueList, progressPct, remainText, workProgress } from '@/mobile/contract'
+import { episodeAsMovie, continueList, progressPct, remainText, workProgress } from '@/mobile/contract'
 import { HRow, PAGE_BOTTOM, PageTop, Pill } from '@/mobile/ui'
-import { PreviewVideo, useInView } from '@/mobile/PreviewVideo'
+import { PreviewVideo, previewStart, useInView } from '@/mobile/PreviewVideo'
 
 /* =====================================================================
    我的（方向 C）：继续观看 / 我的片单 / 影片库信息 / 局域网地址 / 两个朴素的操作行
@@ -139,16 +138,11 @@ export function MineScreen({ data, movies, progress, watchlist, onRescan, onDirs
 
       <Group title="我的片单">
         {list.length > 0 ? (
-          <div className="px-4">
-            <HRow className="pb-0 pt-1.5">
-              {list.map((m) => (
-                <button key={m.id} type="button" onClick={() => onDetail(m)} className="w-[104px] shrink-0 text-left text-m-fg active:opacity-75">
-                  <Cover movie={m} kind="poster" size="sm" className="aspect-[2/3] w-full rounded-lg" />
-                  <span className="mt-2 line-clamp-2 text-[13px] font-medium leading-[1.4]">{m.title}</span>
-                </button>
-              ))}
-            </HRow>
-          </div>
+          <HRow className="pb-0.5 pt-1.5">
+            {list.map((m) => (
+              <WatchlistTile key={m.id} m={m} p={workProgress(m, progress)} onDetail={onDetail} />
+            ))}
+          </HRow>
         ) : (
           <Text>在影片详情里点片单按钮，想看的片子会收在这里</Text>
         )}
@@ -305,20 +299,69 @@ function Text({ children }: { children: ReactNode }) {
   return <p className="pt-1 text-[15px] leading-[1.55] text-m-fg-2">{children}</p>
 }
 
+/** 我的片单横滑卡片（16:10 真实视频关键帧 + 集数/时长角标 + 观看进度条） */
+function WatchlistTile({ m, p, onDetail }: { m: Movie; p?: ProgressItem & { episodeId?: string }; onDetail: (m: Movie) => void }) {
+  const [ref, inView] = useInView<HTMLButtonElement>(0.2)
+  const episodes = m.episodes || []
+  const ep = p?.episodeId && episodes.length ? episodes.find((e) => e.id === p.episodeId) : (episodes.find((e) => e.playable) || episodes[0])
+  const previewTarget = ep ? episodeAsMovie(m, ep) : m
+  const canFrame = inView && (!!previewTarget.thumbUrl || (previewTarget.playable && !previewTarget.transcode && previewTarget.format.toLowerCase() !== 'mkv'))
+  const pct = p ? Math.round(progressPct(p)) : 0
+  const badge = episodes.length ? `共 ${episodes.length} 集` : (m.durationText || null)
+  const studio = m.studio && m.studio !== '其他' ? m.studio : null
+  const sub = [studio, m.sizeText].filter(Boolean).join(' · ')
+
+  return (
+    <button
+      ref={ref}
+      type="button"
+      onClick={() => onDetail(m)}
+      className="w-[152px] shrink-0 text-left text-m-fg transition-opacity active:opacity-75"
+    >
+      <span className="relative block aspect-[16/10] w-full overflow-hidden rounded-xl bg-m-surface ring-1 ring-white/[.07]">
+        <span className="grid h-full w-full place-items-center text-m-fg-3/40">
+          <Film size={20} />
+        </span>
+        {canFrame && (
+          <PreviewVideo
+            movie={previewTarget}
+            mode="frame"
+            at={p ? p.position : previewStart(previewTarget) * (previewTarget.duration || 1)}
+            active
+            noCover
+            className="absolute inset-0 bg-transparent"
+          />
+        )}
+        {badge && (
+          <span className="absolute bottom-1.5 right-1.5 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-white/90 backdrop-blur-sm">
+            {badge}
+          </span>
+        )}
+        {pct > 0 && (
+          <span aria-hidden className="absolute inset-x-0 bottom-0 h-[2.5px] bg-white/20">
+            <span className="block h-full bg-m-accent" style={{ width: `${pct}%` }} />
+          </span>
+        )}
+      </span>
+      <span className="mt-2 line-clamp-2 block text-[13.5px] font-medium leading-[1.35] text-m-fg">{m.title}</span>
+      {sub && <span className="mt-0.5 block truncate text-[11px] text-m-fg-3">{sub}</span>}
+    </button>
+  )
+}
+
 /** 继续观看一行：120×68 缩略图（进视野取当前进度帧）+ 片名 + 「分集 · 剩 x，看到 y%」+ 3px 红色进度条 */
 function ContinueRow({ m, p, onPlay }: { m: Movie; p?: ProgressItem & { episodeId?: string }; onPlay: (m: Movie) => void }) {
   const [ref, inView] = useInView<HTMLButtonElement>(0.3)
   const rest = Math.max(0, (p?.duration || m.duration) - (p?.position || 0))
   const pct = p ? Math.round(progressPct(p)) : 0
   const ep = p?.episodeId && m.episodes ? m.episodes.find((e) => e.id === p.episodeId) : undefined
-  const previewMovie = ep ? { ...m, id: ep.id, playable: ep.playable, format: ep.format } : m
-  const frame = !!p && inView && previewMovie.playable && previewMovie.format.toLowerCase() !== 'mkv'
+  const previewMovie = ep ? episodeAsMovie(m, ep) : m
+  const frame = !!p && inView && (!!previewMovie.thumbUrl || (previewMovie.playable && !previewMovie.transcode && previewMovie.format.toLowerCase() !== 'mkv'))
   return (
     <button ref={ref} type="button" onClick={() => onPlay(m)} className="flex min-h-[56px] w-full items-center gap-3 py-2 text-left text-m-fg active:opacity-75">
-      <span className="relative h-[68px] w-[120px] shrink-0 overflow-hidden rounded-lg bg-m-surface">
-        {frame
-          ? <PreviewVideo movie={previewMovie} mode="frame" at={p?.position || 0} active className="h-full w-full" />
-          : <Cover movie={m} kind="still" size="md" className="h-full w-full" sub={null} />}
+      <span className="relative h-[68px] w-[120px] shrink-0 overflow-hidden rounded-lg bg-m-surface ring-1 ring-white/[.06]">
+        <span className="grid h-full w-full place-items-center text-m-fg-3/40"><Film size={18} /></span>
+        {frame && <PreviewVideo movie={previewMovie} mode="frame" at={p?.position || 0} active noCover className="absolute inset-0 bg-transparent" />}
       </span>
       <div className="min-w-0 flex-1">
         <div className="truncate text-[15px] font-medium leading-[1.35]">{m.title}</div>
