@@ -9,7 +9,7 @@ export default {
         serif: ['"Songti SC"', '"STSong"', '"Noto Serif CJK SC"', 'Georgia', 'serif'],
       },
       colors: {
-        // 方向 C（移动端）调色板：深炭蓝底 + 米白主按钮；红只给字标与进度条
+        // 方向 C（移动端）调色板：深炭蓝底 + 米白主按钮；红只给字标、进度条与片库页签下划线
         m: {
           bg: '#0e0f12', surface: '#17181c', 'surface-2': '#20222a',
           fg: '#f2f3f5', 'fg-2': '#aeb1ba', 'fg-3': '#8b8f99',

@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import type { Movie, ProgressItem } from '@/types'
 import { VideoPlayer } from '@/components/video-player/VideoPlayer'
 
@@ -8,8 +9,11 @@ export interface MobilePlayerProps {
   onProgress: (id: string, position: number, duration: number, title: string, completed: boolean) => void
 }
 
-/** 移动端播放器：全屏沉浸，PC / 移动端共用的同一个播放器组件 */
+/** 移动端播放器：通过 Portal 挂到 body 顶层，避免被隔离层叠上下文或 Drawer/Dialog 遮挡 */
 export function MobilePlayer({ movie, ...rest }: MobilePlayerProps) {
   if (!movie) return null
-  return <VideoPlayer key={movie.id} movie={movie} variant="mobile" {...rest} />
+  return createPortal(
+    <VideoPlayer key={movie.id} movie={movie} variant="mobile" {...rest} />,
+    document.body,
+  )
 }

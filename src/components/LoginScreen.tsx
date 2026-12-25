@@ -1,21 +1,29 @@
-import { useState, type FormEvent } from 'react'
-import { AlertCircle, ChevronDown, ChevronRight } from 'lucide-react'
+import { useRef, useState, type FormEvent } from 'react'
+import { CircleAlert, Eye, EyeOff, ArrowRight } from 'lucide-react'
+import { cn } from '@/lib/utils'
 import { ApiError, login } from '@/lib/api'
-import loginBg from '@/assets/login-bg.jpg'
+import { Brand } from '@/mobile/ui'
 
 interface LoginScreenProps {
   onSuccess: () => void
 }
 
-/** 照 Netflix 落地页复刻的访问口令门：海报墙背景 + 大标题 + 并排输入与红色按钮 */
+/** 桌面端口令门：与移动端统一的深炭蓝暗色磨砂风格，克制干净、无假控件 */
 export function LoginScreen({ onSuccess }: LoginScreenProps) {
+  const inputRef = useRef<HTMLInputElement>(null)
   const [password, setPassword] = useState('')
+  const [show, setShow] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (busy || !password) return
+    if (busy) return
+    if (!password.trim()) {
+      setError('请输入访问口令')
+      inputRef.current?.focus()
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -29,93 +37,74 @@ export function LoginScreen({ onSuccess }: LoginScreenProps) {
   }
 
   return (
-    <div className="relative min-h-screen overflow-hidden bg-black text-white">
-      {/* 海报墙背景 */}
-      <div className="pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">
-        <div className="absolute inset-0 bg-cover bg-center" style={{ backgroundImage: `url(${loginBg})` }} />
-        {/* 中央压暗 + 上下渐隐，保证标题可读 */}
-        <div className="absolute inset-0"
-          style={{ background: 'radial-gradient(ellipse 62% 58% at 50% 44%, rgba(0,0,0,.86) 0%, rgba(0,0,0,.62) 55%, rgba(0,0,0,.35) 100%)' }} />
-        <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/85" />
-      </div>
+    <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-m-page px-6 text-m-fg">
+      {/* 极淡的顶部氛围光晕 */}
+      <div
+        aria-hidden
+        className="pointer-events-none absolute -top-40 left-1/2 h-[420px] w-[720px] -translate-x-1/2 rounded-full opacity-25 blur-[120px]"
+        style={{ background: 'radial-gradient(circle, rgba(229,9,20,0.22) 0%, rgba(45,52,72,0.35) 45%, transparent 75%)' }}
+      />
 
-      <div className="relative z-10 flex min-h-screen flex-col">
-        {/* 顶部导航：左红字 logo，右语言选择 + 红色登录按钮 */}
-        <header className="flex items-center justify-between px-8 py-5 sm:px-[6%]">
-          <span className="font-serif text-[30px] font-black tracking-tighter text-primary sm:text-[34px]">映室</span>
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 items-center gap-1.5 rounded border border-white/40 bg-black/60 px-2.5 text-[13px] text-white">
-              <span>中文</span>
-              <ChevronDown className="h-3.5 w-3.5" />
-            </div>
-            <button type="button" onClick={() => submit()}
-              className="rounded bg-primary px-3.5 py-1.5 text-[14px] font-medium text-white hover:bg-primary/85">
-              登录
+      <div className="relative z-10 w-full max-w-[400px]">
+        <div className="mb-8 flex flex-col items-center text-center">
+          <Brand size="lg" />
+          <p className="mt-3 text-[14px] text-m-fg-2">家庭本地影库 · 局域网直连播放</p>
+        </div>
+
+        <form
+          onSubmit={submit}
+          aria-busy={busy}
+          className="rounded-2xl border border-m-line bg-white/[.03] p-6 shadow-[0_24px_64px_rgba(0,0,0,.45)] backdrop-blur-md"
+        >
+          <label htmlFor="desktop-login-input" className="block text-[13px] font-medium text-m-fg-2">
+            访问口令
+          </label>
+          <div className={cn(
+            'mt-2 flex h-12 items-center gap-1 rounded-xl bg-m-glass pl-4 pr-1.5 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.12)] transition-shadow focus-within:shadow-[inset_0_0_0_1px_rgba(242,243,245,0.4)]',
+            error && 'shadow-[inset_0_0_0_1px_rgba(229,9,20,0.65)]',
+          )}>
+            <input
+              ref={inputRef}
+              id="desktop-login-input"
+              autoFocus
+              type={show ? 'text' : 'password'}
+              value={password}
+              onChange={(e) => { setPassword(e.target.value); if (error) setError('') }}
+              placeholder="输入共享口令"
+              autoComplete="current-password"
+              className="h-full min-w-0 flex-1 bg-transparent text-[15px] tracking-[.04em] text-m-fg outline-none placeholder:tracking-normal placeholder:text-m-fg-3"
+            />
+            <button
+              type="button"
+              onClick={() => setShow((v) => !v)}
+              aria-label={show ? '隐藏口令' : '显示口令'}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-m-fg-2 transition-colors hover:bg-white/10 hover:text-m-fg"
+            >
+              {show ? <EyeOff size={18} /> : <Eye size={18} />}
             </button>
           </div>
-        </header>
-
-        {/* 居中主视觉 */}
-        <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col items-center px-5 pt-10 text-center sm:pt-[6vh]">
-          <h1 className="text-[34px] font-bold leading-[1.18] tracking-tight text-white sm:text-[56px]">
-            无限量的电影、电视节目，<br />以及更多精彩内容
-          </h1>
-          <p className="mt-4 text-[14px] text-white/90 sm:text-[15px]">家庭共享 · 局域网本地播放 · 随时观看</p>
-          <p className="mt-8 text-[13px] text-white sm:text-[14px]">准备好观看了？请输入访问口令以继续。</p>
-
-          <form onSubmit={submit} className="mt-4 flex w-full max-w-[580px] flex-col items-center gap-2 sm:flex-row sm:justify-center">
-            <input
-              autoFocus
-              type="password"
-              value={password}
-              onChange={(e) => { setPassword(e.target.value); setError('') }}
-              placeholder="访问口令"
-              autoComplete="current-password"
-              aria-label="访问口令"
-              className="h-14 w-full rounded-[4px] border border-white/45 bg-black/70 px-4 text-[16px] text-white outline-none placeholder:text-white/55 focus:border-white"
-            />
-            <button type="submit" disabled={busy}
-              className="flex h-14 w-full shrink-0 items-center justify-center gap-1 rounded-[4px] bg-primary px-7 text-[22px] font-medium text-white transition-colors hover:bg-primary/85 disabled:cursor-wait sm:w-[180px]">
-              {busy ? '验证中' : '开始使用'}
-              {!busy && <ChevronRight className="h-5 w-5" />}
-            </button>
-          </form>
 
           {error && (
-            <div className="mt-4 flex items-center gap-2 rounded bg-primary/20 px-3 py-2 text-xs text-red-200">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <p role="alert" className="mt-2.5 flex items-center gap-1.5 text-[12px] text-red-300">
+              <CircleAlert size={14} className="shrink-0 text-m-accent" />
               <span>{error}</span>
-            </div>
+            </p>
           )}
-        </main>
 
-        {/* 底部红色弧光，过渡到下方内容 */}
-        <div className="pointer-events-none relative h-24 w-full" aria-hidden="true">
-          <svg viewBox="0 0 1440 120" preserveAspectRatio="none" className="h-full w-full">
-            <defs>
-              <linearGradient id="arcGlow" x1="0" y1="0" x2="1" y2="0">
-                <stop offset="0%" stopColor="#e50914" stopOpacity="0" />
-                <stop offset="30%" stopColor="#e50914" stopOpacity=".85" />
-                <stop offset="50%" stopColor="#ff4b6e" stopOpacity="1" />
-                <stop offset="70%" stopColor="#e50914" stopOpacity=".85" />
-                <stop offset="100%" stopColor="#e50914" stopOpacity="0" />
-              </linearGradient>
-              <radialGradient id="arcFill" cx="50%" cy="0%" r="70%">
-                <stop offset="0%" stopColor="#2a0814" stopOpacity=".9" />
-                <stop offset="100%" stopColor="#000" stopOpacity="1" />
-              </radialGradient>
-            </defs>
-            <path d="M 0 40 Q 720 -30 1440 40 L 1440 120 L 0 120 Z" fill="url(#arcFill)" />
-            <path d="M 0 40 Q 720 -30 1440 40" fill="none" stroke="#e50914" strokeWidth="14" opacity=".18" />
-            <path d="M 0 40 Q 720 -30 1440 40" fill="none" stroke="url(#arcGlow)" strokeWidth="2.5" />
-          </svg>
-        </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="mt-5 inline-flex h-11 w-full items-center justify-center gap-1.5 rounded-full bg-m-btn text-[15px] font-semibold text-m-btn-fg transition-transform hover:opacity-95 active:scale-[.98] disabled:cursor-wait disabled:opacity-60"
+          >
+            {busy ? '正在验证…' : '进入映室'}
+            {!busy && <ArrowRight size={17} />}
+          </button>
+        </form>
+
+        <p className="mt-6 text-center text-[12px] text-m-fg-3">
+          口令可在服务端 config.json 中配置，验证后 30 天免重复输入
+        </p>
       </div>
-
-      <section className="relative z-10 bg-black px-8 pb-16 pt-2 text-center sm:px-12">
-        <h2 className="text-[22px] font-bold text-white">现正热播</h2>
-        <p className="mt-3 text-[13px] text-white/45">输入访问口令后即可浏览全部影片</p>
-      </section>
     </div>
   )
 }

@@ -4,7 +4,7 @@ import type { Episode, Movie, ProgressItem, ProgressMap } from '@/types'
 import { cn } from '@/lib/utils'
 import { Cover } from '@/components/Cover'
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/components/ui/drawer'
-import { episodeAsMovie, isPlayable, metaParts, resumeText, seriesKey, seriesOf, workProgress, type MobileActions } from './contract'
+import { episodeAsMovie, hasProgress, isPlayable, metaParts, progressPct, resumeText, seriesKey, seriesOf, workProgress, type MobileActions } from './contract'
 import { HRow, IconButton, Meta, Pill, TextButton } from './ui'
 import { PreviewVideo, previewStart, useInView } from './PreviewVideo'
 
@@ -80,14 +80,14 @@ function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags
               mode="frame" at={heroAt} active className="absolute inset-0 h-full w-full" objectPosition="50% 30%" />
           : <Cover movie={m} kind="tall" size="lg" eager sub={null} className="absolute inset-0 h-full w-full" imgClassName="object-[50%_32%]" />}
         <span aria-hidden className="pointer-events-none absolute inset-0" style={{ background: HERO_SHADE }} />
-        <IconButton label="关闭" onClick={onClose} className="absolute right-4 top-3"><X size={20} /></IconButton>
+        <IconButton label="关闭" onClick={onClose} className="absolute right-4 top-3 bg-black/45 backdrop-blur-md"><X size={20} /></IconButton>
       </div>
 
       <div className="relative z-[2] -mt-10 px-4 pb-[calc(2rem+env(safe-area-inset-bottom))]">
         <DrawerTitle className="line-clamp-2 text-[26px] font-semibold leading-[1.25] tracking-normal text-m-fg">{m.title}</DrawerTitle>
         <DrawerDescription className="sr-only">{meta.join('，') || m.title}</DrawerDescription>
         {m.original && <p className="mt-1 text-[12px] leading-[1.4] tracking-[.01em] text-m-fg-3">{m.original}</p>}
-        <div className="mt-2 flex flex-wrap justify-center gap-y-0.5 text-[12px] tracking-[.01em] text-m-fg-2"><Meta parts={meta} /></div>
+        <div className="mt-2 flex flex-wrap gap-y-0.5 text-[12px] tracking-[.01em] text-m-fg-2"><Meta parts={meta} /></div>
 
         {/* 播放 / 片单 */}
         <div className="mt-[18px] flex gap-2">
@@ -96,7 +96,7 @@ function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags
               <Play size={22} fill="currentColor" aria-hidden />
               {resume ? (
                 <span className="flex flex-col items-start leading-[1.2]">
-                  <span>{episodes.length ? '继续播放' : '继续播放'}</span>
+                  <span>继续播放</span>
                   <span className="text-[12px] font-medium tracking-[.01em] opacity-70">
                     {episodes.length && wp?.episodeId ? `${m.episodes?.find((e) => e.id === wp.episodeId)?.label || ''} · ` : ''}{resumeText(wp.position)}
                   </span>
@@ -117,17 +117,19 @@ function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags
           </p>
         )}
 
-        {/* 分集：合集 / 多集，左边关键帧，右边文件名 + 来源 · 大小 */}
+        {/* 分集：合集 / 多集，左边关键帧，右边文件名 + 来源 · 大小 + 进度 */}
         {episodes.length > 0 && (
           <section className="mt-4">
             <p className="text-[13px] font-semibold tracking-[.01em] text-m-fg-3">分集 · 共 {episodes.length} 集</p>
             <ul className="mt-1">
-              {episodes.map((e) => <EpisodeRow key={e.id} e={e} parent={m} onPlay={onPlay} />)}
+              {episodes.map((e) => (
+                <EpisodeRow key={e.id} e={e} parent={m} progress={progressMap?.[e.id]} current={wp?.episodeId === e.id} onPlay={onPlay} />
+              ))}
             </ul>
           </section>
         )}
 
-        {m.desc && <DescBlock text={m.desc} />}
+        {m.desc && m.desc.trim() !== '来自本地硬盘的影片' && <DescBlock text={m.desc} />}
 
         {/* 标签：手动增删，首页牌堆的分类就是这些 */}
         <section className="mt-4">
@@ -138,7 +140,9 @@ function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags
         {/* 来源、主演：点了去搜索 */}
         {(m.studio || actors.length > 0) && (
           <section className="mt-4">
-            <p className="text-[13px] font-semibold tracking-[.01em] text-m-fg-3">{m.studio ? '来源' : '主演'}</p>
+            <p className="text-[13px] font-semibold tracking-[.01em] text-m-fg-3">
+              {m.studio && actors.length > 0 ? '来源与主演' : m.studio ? '来源' : '主演'}
+            </p>
             <div className="no-scrollbar -mx-4 mt-0.5 flex gap-1 overflow-x-auto px-4 pb-1">
               {m.studio && (
                 <button type="button" onClick={() => { onClose(); onSearch(m.studio!) }}
@@ -179,20 +183,31 @@ function SheetBody({ movie: m, inWatchlist, progress, progressMap, tags, allTags
   )
 }
 
-/** 一集一行：左边关键帧（进入视野才取），右边第一行文件名、第二行来源 · 大小；点一行播这一集 */
-function EpisodeRow({ e, parent, onPlay }: { e: Episode; parent: Movie; onPlay: (m: Movie) => void }) {
+/** 一集一行：左边关键帧（进入视野才取，底边带观看进度），右边第一行文件名、第二行来源 · 大小 · 进度；点一行播这一集 */
+function EpisodeRow({ e, parent, progress, current, onPlay }: { e: Episode; parent: Movie; progress?: ProgressItem; current?: boolean; onPlay: (m: Movie) => void }) {
   const [ref, inView] = useInView<HTMLLIElement>(0.3)
   const ep = episodeAsMovie(parent, e)
+  const dur = progress?.duration || e.duration || 0
+  const done = !!progress && (progress.completed || (dur > 0 && progress.position >= dur * 0.98))
+  const inProgress = hasProgress(progress, e.duration)
+  const pct = done ? 100 : inProgress && progress ? Math.round(progressPct(progress)) : 0
+  const status = !e.playable ? '无法播放' : current ? `上次看到 ${pct}%` : done ? '已看完' : inProgress ? `看到 ${pct}%` : null
   return (
     <li ref={ref}>
       <button type="button" disabled={!e.playable} onClick={() => onPlay(ep)}
         className={cn('flex w-full items-center gap-3 border-t border-m-line py-2.5 text-left text-m-fg', e.playable ? 'active:opacity-70' : 'cursor-default opacity-50')}>
-        <PreviewVideo movie={ep} mode="frame" at={previewStart(parent) * (e.duration || 1)} active={inView} className="h-[72px] w-[128px] shrink-0 rounded-[8px]" />
+        <span className={cn('relative h-[72px] w-[128px] shrink-0 overflow-hidden rounded-[8px]', current && 'ring-1 ring-m-fg/40')}>
+          <PreviewVideo movie={ep} mode="frame" at={inProgress && progress ? progress.position : previewStart(parent) * (e.duration || 1)} active={inView} className="h-full w-full" />
+          {pct > 0 && (
+            <span aria-hidden className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
+              <span className="block h-full bg-m-accent" style={{ width: `${pct}%` }} />
+            </span>
+          )}
+        </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-[15px] font-medium leading-[1.3]">{e.title || e.label}</span>
-          <span className="block truncate text-[12px] leading-[1.5] text-m-fg-3">
-            {[parent.studio, e.sizeText].filter(Boolean).join(' · ')}
-            {!e.playable && ' · 无法播放'}
+          <span className="mt-0.5 block truncate text-[12px] leading-[1.5] text-m-fg-3">
+            {[parent.studio, e.sizeText, status].filter(Boolean).join(' · ')}
           </span>
         </span>
       </button>

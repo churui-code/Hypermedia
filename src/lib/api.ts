@@ -1,4 +1,4 @@
-import type { MovieResponse, ProgressMap, ProgressItem, BrowseRoot, BrowseResponse } from '@/types'
+import type { MovieResponse, ProgressMap, ProgressItem, BrowseRoot, BrowseResponse, CacheStatus } from '@/types'
 
 const LS_KEY = 'filmbox_progress_v1'
 
@@ -40,8 +40,30 @@ export async function logout(): Promise<void> {
   } catch { /* 忽略 */ }
 }
 
-export async function fetchMovies(): Promise<MovieResponse> {
-  const r = await fetch('/api/movies')
+export async function fetchMovies(refresh = false): Promise<MovieResponse> {
+  const r = await fetch(refresh ? '/api/movies?refresh=1' : '/api/movies')
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function fetchCacheStatus(): Promise<CacheStatus> {
+  const r = await fetch('/api/cache/status')
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function warmMediaCache(includePreviews = true): Promise<{ ok: true; queued: number; status: CacheStatus }> {
+  const r = await fetch('/api/cache/warm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ includePreviews }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function clearMediaCache(): Promise<{ ok: true; status: CacheStatus }> {
+  const r = await fetch('/api/cache/clear', { method: 'POST' })
   if (!r.ok) return parseError(r)
   return r.json()
 }
@@ -107,4 +129,78 @@ export async function clearProgress(): Promise<void> {
   } catch {
     /* 忽略 */
   }
+}
+
+/* ---------- 文件与文件夹管理 API ---------- */
+
+export interface DirTreeRoot {
+  id: number
+  kind: 'library' | 'shorts'
+  name: string
+  dirs: Array<{ name: string; rel: string; depth: number }>
+}
+
+export async function fetchDirTree(): Promise<DirTreeRoot[]> {
+  const r = await fetch('/api/fs/dirs')
+  if (!r.ok) return parseError(r)
+  const data = await r.json()
+  return data.roots || []
+}
+
+export async function createFolder(root: number, path: string, name: string): Promise<{ ok: true; rel: string }> {
+  const r = await fetch('/api/fs/mkdir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ root, path, name }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function renameFsItem(root: number, rel: string, newName: string): Promise<{ ok: true; newRel: string; name: string }> {
+  const r = await fetch('/api/fs/rename', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ root, rel, newName }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function moveFsItem(
+  srcRoot: number,
+  srcRel: string,
+  dstRoot: number,
+  dstDir: string,
+): Promise<{ ok: true; newRoot: number; newRel: string }> {
+  const r = await fetch('/api/fs/move', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ srcRoot, srcRel, dstRoot, dstDir }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function deleteFsItem(root: number, rel: string): Promise<{ ok: true }> {
+  const r = await fetch('/api/fs/delete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ root, rel }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
+}
+
+export async function updateLibraryDirs(
+  libraryDir: string,
+  shortsDir: string,
+): Promise<{ ok: true; libraryDir: string; shortsDir: string }> {
+  const r = await fetch('/api/config/dirs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ libraryDir, shortsDir }),
+  })
+  if (!r.ok) return parseError(r)
+  return r.json()
 }

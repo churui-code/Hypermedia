@@ -3,11 +3,15 @@
   "version": "2.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 0.0.0.0",
     "start": "node server.js",
+    "pack:portable": "node scripts/pack-portable.mjs",
     "demo:videos": "swift scripts/gen-demo-videos.swift"
   },
   "dependencies": {

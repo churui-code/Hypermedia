@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
-import { MediaPlayer, MediaProvider, Menu, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance, type MenuInstance } from '@vidstack/react'
-import { DefaultVideoLayout, defaultLayoutIcons, type DefaultLayoutTranslations } from '@vidstack/react/player/layouts/default'
-import '@vidstack/react/player/styles/default/theme.css'
-import '@vidstack/react/player/styles/default/layouts/video.css'
-import { ArrowLeft, Maximize, Minimize, Pause, Play } from 'lucide-react'
+import { MediaPlayer, MediaProvider, useMediaPlayer, useMediaRemote, useMediaState, type MediaPlayerInstance } from '@vidstack/react'
+import { ArrowLeft, Maximize, Minimize, Pause, Play, RotateCcw, RotateCw, Volume2, VolumeX } from 'lucide-react'
 import type { Movie, ProgressItem } from '@/types'
 import { seekSecPerWidth, videoSrc } from '@/mobile/contract'
 import { cn, fmtTime } from '@/lib/utils'
 
 /* =====================================================================
-   通用播放器（PC / 移动端共用）：底层是 Vidstack，控制层用它的默认布局——
-   进度条可拖动、控制层无操作 3 秒自动隐藏、点画面切换显示（不碰播放）、全屏时锁横屏，
-   都不用自己写。这里只做三件事：顶栏放「返回 + 片名」、把设置齿轮换成直接的
-   倍速菜单、把进度上报给外壳。演示影片现在也是真实 MP4，走同一条路。
+   影院风通用播放器（PC / 移动端共用）：
+   底层复用 Vidstack 无头内核，控制层完全自绘以契合映室视觉语言——
+   - 上下丝滑渐隐暗幕 + 刘海/底部安全区适配；
+   - 中央三键（-10s / 播放暂停 / +10s）+ 独立缓冲环；
+   - 映室红细进度条（带缓冲轨、拖拽加粗与悬浮时间气泡）；
+   - 右下固定倍速菜单（永远向上展开）与全屏横屏切换；
+   - 画面手势：单击显隐控制层、双击左右 ±10 秒、横滑相对时间拖拽。
    ===================================================================== */
 
 export type PlayerVariant = 'mobile' | 'desktop'
@@ -21,54 +21,50 @@ export interface VideoPlayerProps {
   movie: Movie
   savedProgress?: ProgressItem
   variant: PlayerVariant
-  onClose: () => void
+  /** 内嵌模式（PC 观影页左栏舞台）：铺满父容器而非整页遮罩，Esc 不直接关闭页面 */
+  embedded?: boolean
+  onClose?: () => void
+  onEnded?: () => void
   onProgress: (id: string, position: number, duration: number, title: string, completed: boolean) => void
-}
-
-/** 控制层的无障碍标签 / 提示文案（Vidstack 默认是英文） */
-const ZH: DefaultLayoutTranslations = {
-  'Announcements': '通知', 'Accessibility': '无障碍', 'AirPlay': '隔空播放', 'Audio': '音频', 'Auto': '自动',
-  'Boost': '增强', 'Captions': '字幕', 'Caption Styles': '字幕样式', 'Captions look like this': '字幕显示成这样',
-  'Chapters': '章节', 'Closed-Captions Off': '关闭字幕', 'Closed-Captions On': '开启字幕', 'Connected': '已连接',
-  'Continue': '继续', 'Connecting': '连接中', 'Default': '默认', 'Disabled': '已禁用', 'Disconnected': '已断开',
-  'Display Background': '显示背景', 'Download': '下载', 'Enter Fullscreen': '进入全屏', 'Enter PiP': '进入画中画',
-  'Exit Fullscreen': '退出全屏', 'Exit PiP': '退出画中画', 'Font': '字体', 'Family': '字体', 'Fullscreen': '全屏',
-  'Google Cast': '投射', 'Keyboard Animations': '键盘操作提示', 'LIVE': '直播', 'Loop': '循环', 'Mute': '静音',
-  'Normal': '正常', 'Off': '关', 'Pause': '暂停', 'Play': '播放', 'Playback': '播放', 'PiP': '画中画',
-  'Quality': '画质', 'Replay': '重播', 'Reset': '重置', 'Seek Backward': '后退', 'Seek Forward': '快进', 'Seek': '跳转',
-  'Settings': '设置', 'Skip To Live': '回到直播', 'Speed': '倍速', 'Size': '大小', 'Color': '颜色', 'Opacity': '透明度',
-  'Shadow': '阴影', 'Text': '文字', 'Text Background': '文字背景', 'Track': '轨道', 'Unmute': '取消静音', 'Volume': '音量',
 }
 
 const RATES = [0.75, 1, 1.25, 1.5, 2]
 const REPORT_EVERY = 4000
-/** 画面上横向拖拽是相对时间，一屏对应的秒数随片长自适应（见 seekSecPerWidth）；进度条上拖才是绝对位置 */
+const AUTO_HIDE_MS_MOBILE = 3200
+const AUTO_HIDE_MS_DESKTOP = 2000
 const SEEK_STEP = 10
-
-/** 主题变量要用 `--video-*`：默认布局在 .vds-video-layout 上把 --media-brand 重定义为 var(--video-brand) */
-const THEME: React.CSSProperties & Record<`--${string}`, string> = {
-  '--video-brand': '#f2f3f5',
-  '--video-font-family': 'inherit',
-  '--video-controls-color': '#f2f3f5',
-  '--video-border': '0',
-  '--video-border-radius': '0',
-}
 
 function rateText(r: number) { return r.toFixed(2).replace(/0$/, '') }
 
-export function VideoPlayer({ movie, savedProgress, variant, onClose, onProgress }: VideoPlayerProps) {
+/** 过滤掉空值与无效占位（如 '—'） */
+function validMeta(v: string | number | null | undefined): string | null {
+  if (v == null) return null
+  const s = String(v).trim()
+  return !s || s === '—' || s === '-' ? null : s
+}
+
+/** CSS 横屏：整个播放器旋转 90° 铺满屏幕（浏览器不支持方向锁定时兜底） */
+const ROTATED_STYLE: CSSProperties & Record<`--${string}`, string | number | undefined> = {
+  position: 'fixed', top: 0, left: 0, width: '100vh', height: '100vw',
+  transform: 'rotate(90deg) translateY(-100%)', transformOrigin: 'top left', zIndex: 100,
+}
+
+export function VideoPlayer({ movie, savedProgress, variant, embedded = false, onClose, onEnded, onProgress }: VideoPlayerProps) {
   const player = useRef<MediaPlayerInstance | null>(null)
   const lastReport = useRef(0)
   const resumed = useRef(false)
   const finished = useRef(false)
   const cache = useRef({ pos: 0, dur: 0 })
-  // 回调里永远拿最新的 movie / onProgress / onClose，避免闭包过期
-  const live = useRef({ movie, onProgress, onClose })
-  live.current = { movie, onProgress, onClose }
-  // 竖屏全屏时用 CSS 把整个播放器转成横屏（浏览器不支持方向锁定时的兜底）
+  const live = useRef({ movie, onProgress, onClose, onEnded })
+  live.current = { movie, onProgress, onClose, onEnded }
+
   const [rotated, setRotated] = useState(false)
   useEffect(() => {
-    const reset = () => { if (!document.fullscreenElement && !(document as unknown as { webkitFullscreenElement?: Element }).webkitFullscreenElement) setRotated(false) }
+    const reset = () => {
+      if (!document.fullscreenElement && !(document as unknown as { webkitFullscreenElement?: Element }).webkitFullscreenElement) {
+        setRotated(false)
+      }
+    }
     const onOrient = () => { if (window.innerWidth > window.innerHeight) setRotated(false) }
     document.addEventListener('fullscreenchange', reset)
     document.addEventListener('webkitfullscreenchange', reset)
@@ -81,17 +77,19 @@ export function VideoPlayer({ movie, savedProgress, variant, onClose, onProgress
       window.removeEventListener('resize', onOrient)
     }
   }, [])
+
   const enterFullscreen = useCallback(async () => {
-    try { await player.current?.enterFullscreen() } catch { return } // 浏览器拒绝全屏请求（如非用户手势）就什么都不做
+    try { await player.current?.enterFullscreen() } catch { return }
     await new Promise((r) => setTimeout(r, 200))
     const doc = document as unknown as { fullscreenElement?: Element; webkitFullscreenElement?: Element }
-    if (!doc.fullscreenElement && !doc.webkitFullscreenElement) return // iOS 原生视频全屏：系统自己转横屏
+    if (!doc.fullscreenElement && !doc.webkitFullscreenElement) return
     const orient = (screen as unknown as { orientation?: { lock?: (o: string) => Promise<void>; unlock?: () => void } }).orientation
     let locked = false
     if (orient?.lock) { try { await orient.lock('landscape'); locked = true } catch { /* 不支持 */ } }
     const touch = typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches
     if (!locked && touch && window.innerHeight > window.innerWidth) setRotated(true)
   }, [])
+
   const exitFullscreen = useCallback(async () => {
     setRotated(false)
     const orient = (screen as unknown as { orientation?: { unlock?: () => void } }).orientation
@@ -109,9 +107,9 @@ export function VideoPlayer({ movie, savedProgress, variant, onClose, onProgress
     lastReport.current = Date.now()
   }, [])
   const finish = useCallback(() => { if (finished.current) return; finished.current = true; report() }, [report])
-  const close = useCallback(() => { finish(); live.current.onClose() }, [finish])
+  const close = useCallback(() => { finish(); live.current.onClose?.() }, [finish])
+  const handleEnded = useCallback(() => { report(); live.current.onEnded?.() }, [report])
 
-  // 续播：provider 就绪后再设 currentTime
   const resume = useCallback(() => {
     const p = player.current
     if (!p || resumed.current || !savedProgress) return
@@ -129,237 +127,680 @@ export function VideoPlayer({ movie, savedProgress, variant, onClose, onProgress
     if (!p.paused && Date.now() - lastReport.current >= REPORT_EVERY) report()
   }
 
-  // 卸载时上报最后一段进度
   useLayoutEffect(() => { finished.current = false; return () => finish() }, [finish])
 
-  // Esc：移动端直接关闭；桌面端由外层 Dialog 处理
-  useLayoutEffect(() => {
-    if (variant !== 'mobile') return
+  // 键盘快捷键：Esc 关闭（仅全屏遮罩模式），空格播放/暂停，左右 ±10 秒，M 静音，F 全屏
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !document.fullscreenElement) { e.preventDefault(); live.current.onClose() }
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || target?.isContentEditable) return
+      const p = player.current
+      if (e.key === 'Escape' && !document.fullscreenElement) {
+        if (!embedded && live.current.onClose) { e.preventDefault(); close() }
+        return
+      }
+      if (!p) return
+      if (e.key === ' ') { e.preventDefault(); if (p.paused) p.play().catch(() => {}); else p.pause() }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); p.currentTime = Math.min(p.duration || Infinity, p.currentTime + SEEK_STEP) }
+      else if (e.key === 'ArrowLeft') { e.preventDefault(); p.currentTime = Math.max(0, p.currentTime - SEEK_STEP) }
+      else if (e.key === 'm' || e.key === 'M') { p.muted = !p.muted }
+      else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault()
+        if (document.fullscreenElement) exitFullscreen(); else enterFullscreen()
+      }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [variant])
+  }, [close, embedded, enterFullscreen, exitFullscreen])
 
-  const meta = [movie.year, movie.durationText, movie.resolution].filter(Boolean).join(' / ')
+  const meta = [
+    validMeta(movie.studio),
+    validMeta(movie.year),
+    validMeta(movie.resolution),
+  ].filter(Boolean).join(' · ')
 
   return (
-    <div className={cn('bg-black text-white', variant === 'mobile' ? 'fixed inset-0 z-[60]' : 'relative w-full')}>
-        {/* 移动端：播放器铺满整屏，视频在中间 object-contain 自适应，控制层贴屏幕上下边；桌面端是 16:9 弹窗 */}
-        <MediaPlayer
-          ref={player} src={videoSrc(movie)} title={movie.title} autoPlay playsInline streamType="on-demand"
-          controlsDelay={3000} fullscreenOrientation="landscape"
-          onProviderChange={resume} onCanPlay={resume} onTimeUpdate={onTime} onPause={report} onEnded={report}
-          style={rotated ? { ...THEME, ...ROTATED_STYLE } : THEME} className={variant === 'mobile' ? 'h-full w-full' : 'aspect-video w-full'}
-        >
-          <MediaProvider />
-          {/* 画面层：横滑 = 相对时间拖拽，点一下 = 切换控制层，双击 = ±10 秒（关掉 Vidstack 自带的百分比滑动） */}
-          <SeekSurface />
-          <DefaultVideoLayout
-            icons={defaultLayoutIcons} colorScheme="dark" translations={ZH} seekStep={SEEK_STEP} playbackRates={RATES} noGestures
-            slots={{
-              // 移动端在顶栏放返回；桌面端外层弹窗自带关闭叉，不重复
-              topControlsGroupStart: variant === 'mobile' ? (
-                <button type="button" onClick={close} aria-label="返回"
-                  className="pointer-events-auto inline-flex h-11 w-11 items-center justify-center rounded-full text-white active:bg-white/10">
-                  <ArrowLeft size={22} />
-                </button>
-              ) : undefined,
-              topControlsGroupCenter: (
-                <div className="min-w-0">
-                  <div className="truncate text-[15px] font-semibold leading-[1.3] text-white">{movie.title}</div>
-                  <div className="truncate text-[12px] leading-[1.5] tracking-[.01em] text-white/75">{meta}</div>
-                </div>
-              ),
-              // 中央播放 / 暂停键：只在控制层可见时出现；控制层收起后中间留空，点画面一下就是唤回控制层
-              centerControlsGroupCenter: <CenterButton />,
-              // 全屏：自己接管，竖屏时转横屏
-              fullscreenButton: <FsButton onEnter={enterFullscreen} onExit={exitFullscreen} />,
-              // 把设置齿轮换成直接的倍速菜单：点一下弹出倍速列表
-              settingsMenu: <SpeedMenu />,
-            }}
-          />
-        </MediaPlayer>
-      <SpeedMenuStyle />
+    <div className={cn('bg-black text-[#f2f3f5]', embedded ? 'relative h-full w-full overflow-hidden' : 'pointer-events-auto fixed inset-0 z-[70]')}>
+      <MediaPlayer
+        ref={player}
+        src={videoSrc(movie)}
+        title={movie.title}
+        autoPlay
+        playsInline
+        streamType="on-demand"
+        fullscreenOrientation="landscape"
+        onProviderChange={resume}
+        onCanPlay={resume}
+        onTimeUpdate={onTime}
+        onPause={report}
+        onEnded={handleEnded}
+        style={rotated ? ROTATED_STYLE : undefined}
+        className="relative h-full w-full overflow-hidden bg-black"
+      >
+        <MediaProvider className="h-full w-full" />
+        <PlayerOverlay
+          title={movie.title}
+          meta={meta}
+          variant={variant}
+          embedded={embedded}
+          rotated={rotated}
+          onClose={onClose ? close : undefined}
+          onEnterFs={enterFullscreen}
+          onExitFs={exitFullscreen}
+        />
+      </MediaPlayer>
+      <style>{`
+        [data-media-player] [data-media-provider],
+        [data-media-player] video {
+          width: 100%;
+          height: 100%;
+          object-fit: contain;
+        }
+      `}</style>
     </div>
   )
 }
 
-/** CSS 横屏：整个播放器旋转 90° 铺满屏幕（宽高互换） */
-const ROTATED_STYLE: CSSProperties = {
-  position: 'fixed', top: 0, left: 0, width: '100vh', height: '100vw',
-  transform: 'rotate(90deg) translateY(-100%)', transformOrigin: 'top left', zIndex: 100,
+/* =====================================================================
+   自绘影院控制层 + 手势层
+   ===================================================================== */
+
+interface OverlayProps {
+  title: string
+  meta: string
+  variant: PlayerVariant
+  embedded: boolean
+  rotated: boolean
+  onClose?: () => void
+  onEnterFs: () => void
+  onExitFs: () => void
 }
 
-/** 全屏键：图标随全屏状态切换 */
-function FsButton({ onEnter, onExit }: { onEnter: () => void; onExit: () => void }) {
-  const fs = useMediaState('fullscreen')
-  return (
-    <button type="button" onClick={fs ? onExit : onEnter} aria-label={fs ? '退出全屏' : '全屏'}
-      className="pointer-events-auto inline-flex h-11 w-11 items-center justify-center rounded-full text-white active:bg-white/10">
-      {fs ? <Minimize size={22} /> : <Maximize size={22} />}
-    </button>
-  )
-}
-
-/** 中央播放 / 暂停键（72px）：暂停时是米白实心播放键，播放时是半透明暂停键；控制层隐藏时不出现 */
-function CenterButton() {
-  const remote = useMediaRemote()
-  const paused = useMediaState('paused')
-  const visible = useMediaState('controlsVisible')
-  if (!visible) return null
-  return paused ? (
-    <button type="button" onClick={() => remote.play()} aria-label="播放"
-      className="pointer-events-auto inline-flex h-[72px] w-[72px] items-center justify-center rounded-full bg-[#f2f3f5] text-[#0e0f12] shadow-lg transition-transform duration-150 active:scale-95">
-      <Play size={28} fill="currentColor" className="translate-x-px" />
-    </button>
-  ) : (
-    <button type="button" onClick={() => remote.pause()} aria-label="暂停"
-      className="pointer-events-auto inline-flex h-[72px] w-[72px] items-center justify-center rounded-full border border-white/40 bg-black/40 text-white transition-transform duration-150 active:scale-95">
-      <Pause size={28} fill="currentColor" />
-    </button>
-  )
-}
-
-/** 一屏宽换算成秒，取整显示 */
-function fmtDelta(sec: number) { return `${Math.abs(Math.round(sec))} 秒` }
-
-/**
- * 画面层手势：横向拖动按「相对时间」前进 / 后退（一屏 60 秒到 3 分钟，随片长自适应），拖的时候顶部提示快进 / 后退多少秒；
- * 单击切换控制层；双击左半边后退 10 秒、右半边快进 10 秒。
- */
-function SeekSurface() {
+function PlayerOverlay({ title, meta, variant, embedded, rotated, onClose, onEnterFs, onExitFs }: OverlayProps) {
   const player = useMediaPlayer()
   const remote = useMediaRemote()
-  const controlsVisible = useMediaState('controlsVisible')
-  const [hint, setHint] = useState<{ text: string; sub: string } | null>(null)
-  const g = useRef({ x: 0, y: 0, start: 0, down: false, dragging: false, lastApply: 0, lastTap: 0, tapTimer: 0, hideAt: 0 })
-  const hintTimer = useRef(0)
+  const paused = useMediaState('paused')
+  const waiting = useMediaState('waiting')
+  const canPlay = useMediaState('canPlay')
+  const muted = useMediaState('muted')
+  const currentTime = useMediaState('currentTime')
+  const duration = useMediaState('duration')
+  const bufferedEnd = useMediaState('bufferedEnd')
+  const rate = useMediaState('playbackRate')
+  const fullscreen = useMediaState('fullscreen')
 
-  const showHint = (text: string, sub: string, ms = 900) => {
+  const [visible, setVisible] = useState(true)
+  const [speedOpen, setSpeedOpen] = useState(false)
+  const [scrubTime, setScrubTime] = useState<number | null>(null)
+  const [hint, setHint] = useState<{ dir?: 'back' | 'fwd'; text: string; sub: string; pct?: number } | null>(null)
+
+  const hideTimer = useRef(0)
+  const hintTimer = useRef(0)
+  const speedRef = useRef<HTMLDivElement>(null)
+  const lastMouse = useRef({ x: -1, y: -1 })
+  const gesture = useRef({ x: 0, y: 0, start: 0, down: false, dragging: false, lastApply: 0, lastTap: 0, tapTimer: 0 })
+
+  const holdOpen = paused || speedOpen || scrubTime !== null
+  const hideDelay = variant === 'desktop' ? AUTO_HIDE_MS_DESKTOP : AUTO_HIDE_MS_MOBILE
+
+  const clearHide = useCallback(() => window.clearTimeout(hideTimer.current), [])
+  const armHide = useCallback(() => {
+    clearHide()
+    if (holdOpen) return
+    hideTimer.current = window.setTimeout(() => setVisible(false), hideDelay)
+  }, [clearHide, holdOpen, hideDelay])
+
+  // 暂停、拖进度条或打开倍速菜单时保持控制层可见；恢复播放后重新计时自动隐藏
+  useEffect(() => {
+    if (holdOpen) {
+      clearHide()
+      if (paused) setVisible(true)
+    } else if (visible) {
+      armHide()
+    }
+    return clearHide
+  }, [holdOpen, paused, visible, armHide, clearHide])
+
+  useEffect(() => () => {
+    window.clearTimeout(hideTimer.current)
     window.clearTimeout(hintTimer.current)
-    setHint({ text, sub })
+    window.clearTimeout(gesture.current.tapTimer)
+  }, [])
+
+  // 点击倍速菜单外部自动收起
+  useEffect(() => {
+    if (!speedOpen) return
+    const onDown = (e: PointerEvent) => {
+      if (!speedRef.current?.contains(e.target as Node)) setSpeedOpen(false)
+    }
+    window.addEventListener('pointerdown', onDown, true)
+    return () => window.removeEventListener('pointerdown', onDown, true)
+  }, [speedOpen])
+
+  const poke = useCallback(() => {
+    setVisible(true)
+    armHide()
+  }, [armHide])
+
+  // 桌面端统一在播放器根容器监听鼠标真实移动（≥4px）与移出：
+  // 1) 记录全区域坐标（含顶栏/底栏/中央按钮），避免隐藏瞬间浏览器在原位补发合成 pointermove 重新唤起控制层；
+  // 2) 鼠标移出播放区域时立刻收起控制层。
+  useEffect(() => {
+    if (variant !== 'desktop') return
+    const el = player?.el
+    if (!el) return
+    const onMove = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse' || gesture.current.down) return
+      const dx = e.clientX - lastMouse.current.x
+      const dy = e.clientY - lastMouse.current.y
+      if (lastMouse.current.x < 0 || dx * dx + dy * dy >= 16) {
+        lastMouse.current = { x: e.clientX, y: e.clientY }
+        poke()
+      }
+    }
+    const onLeave = () => {
+      lastMouse.current = { x: -1, y: -1 }
+      if (holdOpen) return
+      clearHide()
+      setVisible(false)
+    }
+    el.addEventListener('pointermove', onMove)
+    el.addEventListener('pointerleave', onLeave)
+    return () => {
+      el.removeEventListener('pointermove', onMove)
+      el.removeEventListener('pointerleave', onLeave)
+    }
+  }, [variant, player, holdOpen, clearHide, poke])
+
+  const showHint = (next: { dir?: 'back' | 'fwd'; text: string; sub: string; pct?: number }, ms = 900) => {
+    window.clearTimeout(hintTimer.current)
+    setHint(next)
     hintTimer.current = window.setTimeout(() => setHint(null), ms)
   }
-  const clamp = (t: number) => Math.max(0, Math.min(player?.duration || Infinity, t))
 
-  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const s = g.current
-    s.x = e.clientX; s.y = e.clientY; s.start = player?.currentTime || 0; s.down = true; s.dragging = false; s.lastApply = 0
+  const clampTime = (t: number) => Math.max(0, Math.min(duration || player?.duration || Infinity, t))
+
+  const skip = (delta: number) => {
+    if (!player) return
+    const target = clampTime(player.currentTime + delta)
+    remote.seek(target)
+    showHint({
+      dir: delta > 0 ? 'fwd' : 'back',
+      text: delta > 0 ? `快进 ${Math.abs(delta)} 秒` : `后退 ${Math.abs(delta)} 秒`,
+      sub: fmtTime(target),
+    })
+    poke()
+  }
+
+  const togglePlay = () => {
+    if (paused) remote.play()
+    else remote.pause()
+    poke()
+  }
+
+  /* ---------- 画面手势：横滑相对时间拖拽 / 单击显隐控制层 / 双击 ±10s ---------- */
+  const onSurfaceDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const g = gesture.current
+    g.x = e.clientX; g.y = e.clientY
+    g.start = player?.currentTime || 0
+    g.down = true; g.dragging = false; g.lastApply = 0
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
   }
-  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const s = g.current
-    if (!s.down || !player) return
-    const dx = e.clientX - s.x, dy = e.clientY - s.y
-    if (!s.dragging) {
+
+  const onSurfaceMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const g = gesture.current
+    if (!g.down || !player) return
+    const dx = e.clientX - g.x, dy = e.clientY - g.y
+    if (!g.dragging) {
       if (Math.abs(dx) < 12 || Math.abs(dy) > Math.abs(dx)) return
-      s.dragging = true
-      remote.pauseControls()
+      g.dragging = true
     }
     e.preventDefault()
-    const perWidth = seekSecPerWidth(player.duration)
-    const target = clamp(s.start + (dx / e.currentTarget.clientWidth) * perWidth)
-    // 拖动中节流地应用，松手再落到最终位置
+    const dur = player.duration || duration || 0
+    const target = clampTime(g.start + (dx / e.currentTarget.clientWidth) * seekSecPerWidth(dur))
     const now = performance.now()
-    if (now - s.lastApply > 120) { s.lastApply = now; player.currentTime = target }
-    showHint(target >= s.start ? `快进 ${fmtDelta(target - s.start)}` : `后退 ${fmtDelta(s.start - target)}`, fmtTime(target), 120000)
+    if (now - g.lastApply > 100) { g.lastApply = now; player.currentTime = target }
+    const diff = target - g.start
+    showHint({
+      dir: diff >= 0 ? 'fwd' : 'back',
+      text: diff >= 0 ? `+${Math.abs(Math.round(diff))} 秒` : `-${Math.abs(Math.round(diff))} 秒`,
+      sub: `${fmtTime(target)} / ${fmtTime(dur)}`,
+      pct: dur > 0 ? Math.min(100, (target / dur) * 100) : undefined,
+    }, 120000)
   }
-  const onPointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const s = g.current
-    if (!s.down) return
-    s.down = false
-    if (s.dragging || !player) {
+
+  const onSurfaceUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const g = gesture.current
+    if (!g.down) return
+    g.down = false
+    if (g.dragging || !player) {
       if (player) {
-        const dx = e.clientX - s.x
-        player.currentTime = clamp(s.start + (dx / e.currentTarget.clientWidth) * seekSecPerWidth(player.duration))
-        remote.resumeControls()
+        const dur = player.duration || duration || 0
+        player.currentTime = clampTime(g.start + ((e.clientX - g.x) / e.currentTarget.clientWidth) * seekSecPerWidth(dur))
       }
-      s.dragging = false
+      g.dragging = false
       window.clearTimeout(hintTimer.current)
-      hintTimer.current = window.setTimeout(() => setHint(null), 900)
+      hintTimer.current = window.setTimeout(() => setHint(null), 700)
       return
     }
-    // 单击 / 双击：等 300ms 判断是不是双击
+    if (speedOpen) { setSpeedOpen(false); return }
     const now = performance.now()
-    if (now - s.lastTap < 300) {
-      window.clearTimeout(s.tapTimer)
-      s.lastTap = 0
+    // 桌面端鼠标交互：单击画面播放/暂停，双击画面全屏；移动端：单击显隐控制层，双击左右 ±10s
+    if (variant === 'desktop' && e.pointerType === 'mouse') {
+      if (now - g.lastTap < 260) {
+        window.clearTimeout(g.tapTimer)
+        g.lastTap = 0
+        if (fullscreen) onExitFs(); else onEnterFs()
+      } else {
+        g.lastTap = now
+        g.tapTimer = window.setTimeout(() => {
+          if (g.lastTap !== now) return
+          g.lastTap = 0
+          togglePlay()
+        }, 220)
+      }
+      return
+    }
+    if (now - g.lastTap < 280) {
+      window.clearTimeout(g.tapTimer)
+      g.lastTap = 0
       const r = e.currentTarget.getBoundingClientRect()
-      const forward = e.clientX - r.left > r.width / 2
-      remote.seek(player.currentTime + (forward ? SEEK_STEP : -SEEK_STEP))
-      showHint(forward ? `快进 ${SEEK_STEP} 秒` : `后退 ${SEEK_STEP} 秒`, fmtTime(player.currentTime + (forward ? SEEK_STEP : -SEEK_STEP)))
+      skip(e.clientX - r.left > r.width / 2 ? SEEK_STEP : -SEEK_STEP)
     } else {
-      s.lastTap = now
-      s.tapTimer = window.setTimeout(() => {
-        if (s.lastTap !== now) return
-        s.lastTap = 0
-        // 单击画面 = 收起 / 唤回控制层（不碰播放）。暂停态下 resumeControls 不会把控制层叫回来，直接 show
-        if (controlsVisible) player?.controls.hide(0); else player?.controls.show(0)
-      }, 300)
+      g.lastTap = now
+      g.tapTimer = window.setTimeout(() => {
+        if (g.lastTap !== now) return
+        g.lastTap = 0
+        setVisible((v) => {
+          const next = !v
+          if (next) armHide()
+          else clearHide()
+          return next
+        })
+      }, 280)
     }
   }
+
+  const displayTime = scrubTime ?? currentTime
+  const buffering = waiting || !canPlay
 
   return (
     <>
-      <div className="absolute inset-0 z-[1] touch-none select-none" onPointerDown={onPointerDown} onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onContextMenu={(e) => e.preventDefault()} />
-      {hint && <SeekHint {...hint} />}
+      {/* 画面手势层（桌面端自动隐藏时同步隐藏鼠标指针） */}
+      <div
+        className={cn('absolute inset-0 z-[1] touch-none select-none', variant === 'desktop' && !visible && 'cursor-none')}
+        onPointerDown={onSurfaceDown}
+        onPointerMove={onSurfaceMove}
+        onPointerUp={onSurfaceUp}
+        onPointerCancel={onSurfaceUp}
+        onContextMenu={(e) => e.preventDefault()}
+      />
+
+      {/* 缓冲指示（控制层收起时也可见，与播放键互斥不重叠） */}
+      {buffering && !paused && (
+        <div className="pointer-events-none absolute inset-0 z-[2] grid place-items-center">
+          <span className="h-11 w-11 animate-spin rounded-full border-[2.5px] border-white/20 border-t-[#f2f3f5]" />
+        </div>
+      )}
+
+      {/* 快进 / 后退磨砂提示胶囊 */}
+      {hint && (
+        <div className="pointer-events-none absolute left-1/2 top-[15%] z-[4] min-w-[136px] -translate-x-1/2 rounded-2xl border border-white/10 bg-black/70 px-4 py-2.5 text-center shadow-[0_12px_32px_rgba(0,0,0,.55)] backdrop-blur-md">
+          <div className="inline-flex items-center justify-center gap-1.5 text-[14px] font-semibold leading-tight text-white">
+            {hint.dir === 'back' && <RotateCcw size={14} className="text-white/80" />}
+            {hint.dir === 'fwd' && <RotateCw size={14} className="text-white/80" />}
+            <span>{hint.text}</span>
+          </div>
+          <div className="mt-1 text-[12px] tabular-nums text-white/70">{hint.sub}</div>
+          {hint.pct !== undefined && (
+            <div className="mt-2 h-[3px] w-full overflow-hidden rounded-full bg-white/20">
+              <div className="h-full rounded-full bg-[#e50914]" style={{ width: `${hint.pct}%` }} />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 控制层总容器 */}
+      <div
+        className={cn(
+          'pointer-events-none absolute inset-0 z-[3] flex flex-col justify-between transition-opacity duration-200',
+          visible ? 'opacity-100' : 'opacity-0',
+        )}
+      >
+        {/* 顶栏渐隐暗幕：移动端或全屏时展示返回与标题；PC 内嵌非全屏时页面下方已有完整标题，保持画面顶部通透 */}
+        {(!embedded || fullscreen) ? (
+          <header
+            className={cn(
+              'flex items-center gap-2 bg-gradient-to-b from-black/75 via-black/30 to-transparent pb-8',
+              'pl-[calc(env(safe-area-inset-left,0px)+8px)] pr-[calc(env(safe-area-inset-right,0px)+12px)] pt-[calc(env(safe-area-inset-top,0px)+8px)]',
+              visible && 'pointer-events-auto',
+            )}
+            onPointerDown={(e) => { e.stopPropagation(); poke() }}
+          >
+            {onClose && (
+              <button type="button" onClick={fullscreen ? onExitFs : onClose} aria-label={fullscreen ? '退出全屏' : '返回'}
+                className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white transition-transform hover:bg-white/10 active:scale-90 active:bg-white/15">
+                <ArrowLeft size={22} />
+              </button>
+            )}
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-[16px] font-semibold leading-[1.3] text-[#f2f3f5]">{title}</h1>
+              {meta && <p className="mt-0.5 truncate text-[12px] leading-[1.35] text-white/60">{meta}</p>}
+            </div>
+            {variant === 'mobile' && (
+              <button type="button" onClick={() => { if (player) player.muted = !muted; poke() }}
+                aria-label={muted ? '取消静音' : '静音'}
+                className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white/90 transition-transform active:scale-90 active:bg-white/10">
+                {muted ? <VolumeX size={20} /> : <Volume2 size={20} />}
+              </button>
+            )}
+          </header>
+        ) : (
+          <div aria-hidden />
+        )}
+
+        {/* 中央控件：移动端保留触控三键；PC 端播放时画面完全干净，仅暂停时呈现极简磨砂播放徽章 */}
+        {variant === 'mobile' ? (
+          <div className="flex items-center justify-center gap-9 sm:gap-12">
+            <button
+              type="button"
+              onClick={() => skip(-SEEK_STEP)}
+              aria-label={`后退 ${SEEK_STEP} 秒`}
+              className={cn(
+                'relative inline-flex h-12 w-12 items-center justify-center rounded-full bg-black/40 text-white/95 ring-1 ring-white/15 backdrop-blur-md transition-transform active:scale-90',
+                visible && 'pointer-events-auto',
+              )}
+            >
+              <RotateCcw size={22} strokeWidth={1.9} />
+              <span className="pointer-events-none absolute mt-0.5 text-[9px] font-bold tabular-nums">10</span>
+            </button>
+
+            {!(buffering && !paused) ? (
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label={paused ? '播放' : '暂停'}
+                className={cn(
+                  'inline-flex h-[68px] w-[68px] items-center justify-center rounded-full transition-transform active:scale-90',
+                  paused
+                    ? 'bg-[#f2f3f5] text-[#0e0f12] shadow-[0_10px_30px_rgba(0,0,0,.55)]'
+                    : 'bg-black/45 text-white ring-1 ring-white/25 backdrop-blur-md',
+                  visible && 'pointer-events-auto',
+                )}
+              >
+                {paused ? <Play size={28} fill="currentColor" className="translate-x-0.5" /> : <Pause size={26} fill="currentColor" />}
+              </button>
+            ) : (
+              <span className="h-[68px] w-[68px]" />
+            )}
+
+            <button
+              type="button"
+              onClick={() => skip(SEEK_STEP)}
+              aria-label={`快进 ${SEEK_STEP} 秒`}
+              className={cn(
+                'relative inline-flex h-12 w-12 items-center justify-center rounded-full bg-black/40 text-white/95 ring-1 ring-white/15 backdrop-blur-md transition-transform active:scale-90',
+                visible && 'pointer-events-auto',
+              )}
+            >
+              <RotateCw size={22} strokeWidth={1.9} />
+              <span className="pointer-events-none absolute mt-0.5 text-[9px] font-bold tabular-nums">10</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center justify-center">
+            {paused && (
+              <button
+                type="button"
+                onClick={togglePlay}
+                aria-label="播放"
+                className={cn(
+                  'inline-flex h-16 w-16 items-center justify-center rounded-full bg-black/50 text-[#f2f3f5] ring-1 ring-white/20 shadow-[0_12px_32px_rgba(0,0,0,.55)] backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/65 active:scale-95',
+                  visible && 'pointer-events-auto',
+                )}
+              >
+                <Play size={26} fill="currentColor" strokeWidth={1.6} strokeLinejoin="round" className="translate-x-0.5" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 底部渐隐暗幕 + 影院进度条 + 控件行 */}
+        <footer
+          className={cn(
+            'bg-gradient-to-t from-black/85 via-black/40 to-transparent pt-10',
+            variant === 'desktop'
+              ? 'px-4 pb-3'
+              : 'pl-[calc(env(safe-area-inset-left,0px)+16px)] pr-[calc(env(safe-area-inset-right,0px)+12px)] pb-[calc(env(safe-area-inset-bottom,0px)+12px)]',
+            visible && 'pointer-events-auto',
+          )}
+          onPointerDown={(e) => { e.stopPropagation(); poke() }}
+        >
+          <ScrubBar
+            time={displayTime}
+            duration={duration}
+            buffered={bufferedEnd}
+            scrubbing={scrubTime !== null}
+            rotated={rotated}
+            onScrubStart={(t) => setScrubTime(t)}
+            onScrubMove={(t) => setScrubTime(t)}
+            onScrubEnd={(t) => {
+              setScrubTime(null)
+              if (player) player.currentTime = t
+              poke()
+            }}
+          />
+
+          <div className="mt-0.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1">
+              {variant === 'desktop' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={togglePlay}
+                    aria-label={paused ? '播放' : '暂停'}
+                    title={paused ? '播放（空格）' : '暂停（空格）'}
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full text-white transition-colors hover:bg-white/10 active:scale-95"
+                  >
+                    {paused ? <Play size={18} fill="currentColor" className="translate-x-px" /> : <Pause size={18} fill="currentColor" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => skip(-SEEK_STEP)}
+                    aria-label={`后退 ${SEEK_STEP} 秒`}
+                    title={`后退 ${SEEK_STEP} 秒（←）`}
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/10 hover:text-white active:scale-95"
+                  >
+                    <RotateCcw size={17} strokeWidth={1.9} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => skip(SEEK_STEP)}
+                    aria-label={`快进 ${SEEK_STEP} 秒`}
+                    title={`快进 ${SEEK_STEP} 秒（→）`}
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/10 hover:text-white active:scale-95"
+                  >
+                    <RotateCw size={17} strokeWidth={1.9} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { if (player) player.muted = !muted; poke() }}
+                    aria-label={muted ? '取消静音' : '静音'}
+                    title={muted ? '取消静音（M）' : '静音（M）'}
+                    className="inline-flex h-9 w-9 items-center justify-center rounded-full text-white/85 transition-colors hover:bg-white/10 hover:text-white active:scale-95"
+                  >
+                    {muted ? <VolumeX size={18} /> : <Volume2 size={18} />}
+                  </button>
+                </>
+              )}
+              <div className={cn('flex items-center gap-1.5 text-[12px] font-medium tabular-nums', variant === 'desktop' && 'ml-1.5')}>
+                <span className="text-[#f2f3f5]">{fmtTime(displayTime)}</span>
+                <span className="text-white/35">/</span>
+                <span className="text-white/55">{fmtTime(duration)}</span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1">
+              {/* 倍速菜单：永远固定在底栏右下角向上弹出 */}
+              <div ref={speedRef} className="relative inline-flex">
+                <button
+                  type="button"
+                  onClick={() => { setSpeedOpen((v) => !v); poke() }}
+                  aria-haspopup="menu"
+                  aria-expanded={speedOpen}
+                  aria-label={`倍速，当前 ${rateText(rate)} 倍`}
+                  className={cn(
+                    'inline-flex items-center justify-center rounded-full font-semibold tabular-nums transition-colors active:scale-95',
+                    variant === 'desktop'
+                      ? 'h-8 min-w-[44px] px-2.5 text-[12.5px]'
+                      : 'h-9 min-w-[52px] px-3 text-[13px]',
+                    speedOpen || rate !== 1
+                      ? 'bg-white/[.18] text-white ring-1 ring-white/20'
+                      : variant === 'desktop'
+                        ? 'text-white/85 hover:bg-white/10 hover:text-white'
+                        : 'bg-white/10 text-white/90 hover:bg-white/15',
+                  )}
+                >
+                  {rateText(rate)}<span className="ml-px text-[11px] opacity-75">×</span>
+                </button>
+
+                {speedOpen && (
+                  <div
+                    role="menu"
+                    aria-label="选择倍速"
+                    className="absolute bottom-[calc(100%+38px)] right-0 z-[20] w-[96px] rounded-[14px] border border-white/15 bg-[#191b22]/95 p-1.5 shadow-[0_14px_36px_rgba(0,0,0,.65)] backdrop-blur-md"
+                  >
+                    {RATES.map((r) => {
+                      const active = Math.abs(r - rate) < 0.01
+                      return (
+                        <button
+                          key={r}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          onClick={() => { if (player) player.playbackRate = r; setSpeedOpen(false); poke() }}
+                          className={cn(
+                            'flex h-10 w-full items-center justify-center rounded-[10px] text-[14px] tabular-nums transition-colors',
+                            active
+                              ? 'bg-[#f2f3f5] font-semibold text-[#0e0f12]'
+                              : 'font-medium text-[#aeb1ba] hover:bg-white/10 hover:text-white active:bg-white/15',
+                          )}
+                        >
+                          {rateText(r)}×
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => { if (fullscreen) onExitFs(); else onEnterFs(); poke() }}
+                aria-label={fullscreen ? '退出全屏' : '全屏'}
+                className="inline-flex h-10 w-10 items-center justify-center rounded-full text-white/90 transition-transform active:scale-90 active:bg-white/10"
+              >
+                {fullscreen ? <Minimize size={20} /> : <Maximize size={20} />}
+              </button>
+            </div>
+          </div>
+        </footer>
+      </div>
     </>
   )
 }
 
-/** 顶部提示：快进 / 后退多少秒 + 目标时间 */
-function SeekHint({ text, sub }: { text: string; sub: string }) {
+/* =====================================================================
+   自绘进度条：36px 触控热区、缓冲轨、映室红进度条、拖拽加粗 + 悬浮时间气泡
+   ===================================================================== */
+
+interface ScrubBarProps {
+  time: number
+  duration: number
+  buffered: number
+  scrubbing: boolean
+  rotated: boolean
+  onScrubStart: (t: number) => void
+  onScrubMove: (t: number) => void
+  onScrubEnd: (t: number) => void
+}
+
+function ScrubBar({ time, duration, buffered, scrubbing, rotated, onScrubStart, onScrubMove, onScrubEnd }: ScrubBarProps) {
+  const barRef = useRef<HTMLDivElement>(null)
+  const dragging = useRef(false)
+
+  const calc = (clientX: number, clientY: number) => {
+    const el = barRef.current
+    if (!el || !duration) return 0
+    const r = el.getBoundingClientRect()
+    const ratio = rotated
+      ? Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height)))
+      : Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width)))
+    return ratio * duration
+  }
+
+  const onDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!duration) return
+    e.stopPropagation()
+    dragging.current = true
+    try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* 忽略 */ }
+    onScrubStart(calc(e.clientX, e.clientY))
+  }
+
+  const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragging.current) return
+    e.stopPropagation()
+    onScrubMove(calc(e.clientX, e.clientY))
+  }
+
+  const onUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragging.current) return
+    e.stopPropagation()
+    dragging.current = false
+    onScrubEnd(calc(e.clientX, e.clientY))
+  }
+
+  const pct = duration > 0 ? Math.max(0, Math.min(100, (time / duration) * 100)) : 0
+  const bufPct = duration > 0 ? Math.max(0, Math.min(100, (buffered / duration) * 100)) : 0
+
   return (
-    <div className="pointer-events-none absolute left-1/2 top-[16%] z-[2] -translate-x-1/2 rounded-full bg-black/60 px-4 py-2 text-center text-white">
-      <div className="text-[14px] font-semibold leading-[1.3]">{text}</div>
-      <div className="text-[12px] tabular-nums leading-[1.4] text-white/70">{sub}</div>
+    <div
+      ref={barRef}
+      role="slider"
+      aria-label="播放进度"
+      aria-valuemin={0}
+      aria-valuemax={Math.round(duration || 0)}
+      aria-valuenow={Math.round(time || 0)}
+      tabIndex={0}
+      onPointerDown={onDown}
+      onPointerMove={onMove}
+      onPointerUp={onUp}
+      onPointerCancel={onUp}
+      className="relative flex h-9 cursor-pointer touch-none items-center select-none"
+    >
+      {/* 拖拽时的悬浮时间气泡 */}
+      {scrubbing && (
+        <div
+          className="pointer-events-none absolute -top-9 -translate-x-1/2 rounded-lg border border-white/15 bg-[#191b22]/95 px-2.5 py-1 text-[12px] font-semibold tabular-nums text-white shadow-lg backdrop-blur-md"
+          style={{ left: `clamp(32px, ${pct}%, calc(100% - 32px))` }}
+        >
+          {fmtTime(time)}
+        </div>
+      )}
+
+      {/* 轨道 */}
+      <div className={cn('relative w-full rounded-full bg-white/20 transition-[height] duration-150', scrubbing ? 'h-[6px]' : 'h-[3.5px]')}>
+        <div className="absolute inset-y-0 left-0 rounded-full bg-white/30" style={{ width: `${bufPct}%` }} />
+        <div className="absolute inset-y-0 left-0 rounded-full bg-[#e50914]" style={{ width: `${pct}%` }} />
+        <span
+          className={cn(
+            'absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#f2f3f5] shadow-[0_1px_6px_rgba(0,0,0,.6)] transition-transform duration-150',
+            scrubbing ? 'h-4 w-4 scale-100' : 'h-3 w-3 scale-100',
+          )}
+          style={{ left: `${pct}%` }}
+        />
+      </div>
     </div>
-  )
-}
-
-/** 倍速菜单：按钮显示当前倍速，点开是 0.75 / 1 / 1.25 / 1.5 / 2 列表 */
-function SpeedMenu() {
-  const player = useMediaPlayer()
-  const rate = useMediaState('playbackRate')
-  const menu = useRef<MenuInstance | null>(null)
-  return (
-    // 默认布局把 .vds-menu 设成 display:contents，菜单的定位交给这层包裹
-    <span className="relative inline-flex">
-    <Menu.Root ref={menu} className="vds-menu speed-menu">
-      <Menu.Button className="speed-menu-btn" aria-label={`倍速，当前 ${rateText(rate)} 倍`}>
-        {rateText(rate)}<span className="text-[0.8em] opacity-70">×</span>
-      </Menu.Button>
-      <Menu.Items className="speed-menu-items" placement="top">
-        <Menu.RadioGroup value={String(rate)} onChange={(v) => { if (player) player.playbackRate = Number(v); menu.current?.close() }}>
-          {RATES.map((r) => (
-            <Menu.Radio key={r} value={String(r)} className="speed-menu-item" data-on={r === rate ? '' : undefined}>
-              {rateText(r)}×
-            </Menu.Radio>
-          ))}
-        </Menu.RadioGroup>
-      </Menu.Items>
-    </Menu.Root>
-    </span>
-  )
-}
-
-/** 菜单的样式：从按钮上方弹出，米白高亮当前项（红色不出现在这里） */
-function SpeedMenuStyle() {
-  return (
-    <style>{`
-      /* 小布局自带的中央播放键：播放时点它会变成暂停，和「点画面 = 收起控制层」冲突，换成只在暂停时出现的 CenterPlay */
-      [data-media-player] .vds-play-button { display: none; }
-      /* 铺满整屏时视频保持比例居中（上下或左右留黑） */
-      [data-media-player] video, [data-media-player] .vds-provider { object-fit: contain; }
-      .speed-menu-btn { display: inline-flex; align-items: center; height: 44px; min-width: 48px; justify-content: center; padding: 0 8px; border-radius: 999px; font-size: 13px; font-weight: 600; letter-spacing: .01em; color: #f2f3f5; font-variant-numeric: tabular-nums; }
-      .speed-menu-btn:active { background: rgba(255,255,255,.12); }
-      .speed-menu-items { position: absolute; right: 0; bottom: calc(100% + 8px); min-width: 92px; padding: 6px; border-radius: 14px; background: rgba(32,34,42,.96); border: 1px solid rgba(255,255,255,.1); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
-      .speed-menu-item { display: flex; align-items: center; justify-content: center; height: 44px; border-radius: 10px; font-size: 15px; font-weight: 500; color: #aeb1ba; }
-      .speed-menu-item[data-on] { background: #f2f3f5; color: #0e0f12; font-weight: 600; }
-      .speed-menu-item[data-focus] { background: rgba(255,255,255,.12); color: #f2f3f5; }
-    `}</style>
   )
 }

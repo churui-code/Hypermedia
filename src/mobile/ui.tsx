@@ -2,7 +2,7 @@ import { ArrowLeft } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
 
-/** 品牌字标：红色宋体「映」+ 白色「室」。红色只允许出现在这里和进度条 */
+/** 品牌字标：红色宋体「映」+ 白色「室」。红色只允许出现在这里、进度条和片库页签的下划线 */
 export function Brand({ className, size = 'md' }: { className?: string; size?: 'md' | 'lg' }) {
   return (
     <span aria-label="映室" className={cn('inline-flex items-baseline gap-px font-semibold leading-none text-m-fg', size === 'lg' ? 'text-[44px] gap-0.5' : 'text-[22px]', className)}>

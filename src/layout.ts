@@ -4,7 +4,7 @@ export interface LayoutProps {
   data: MovieResponse | null
   progress: ProgressMap
   error: string
-  onReload: () => void
+  onReload: (forceRefresh?: boolean) => void
   onDetail: (m: Movie) => void
   onPlay: (m: Movie) => void
   onActor: (actor: string) => void

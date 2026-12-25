@@ -1,11 +1,14 @@
-import { ChevronRight, LogOut, RefreshCw, Trash2, Wifi } from 'lucide-react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { Check, ChevronRight, CircleAlert, Clapperboard, FolderOpen, LogOut, RefreshCw, Trash2, Wifi } from 'lucide-react'
 import { Switch } from '@/components/ui/switch'
+import { ApiError, updateLibraryDirs } from '@/lib/api'
 import { lanHost } from '@/lib/lan'
-import type { ReactNode } from 'react'
+import { cn } from '@/lib/utils'
 import type { Movie, MovieResponse, ProgressItem, ProgressMap } from '@/types'
 import { Cover } from '@/components/Cover'
-import { continueList, progressPct, remainText } from '@/mobile/contract'
+import { continueList, progressPct, remainText, workProgress } from '@/mobile/contract'
 import { HRow, PAGE_BOTTOM, PageTop, Pill } from '@/mobile/ui'
+import { PreviewVideo, useInView } from '@/mobile/PreviewVideo'
 
 /* =====================================================================
    我的（方向 C）：继续观看 / 我的片单 / 影片库信息 / 局域网地址 / 两个朴素的操作行
@@ -18,6 +21,7 @@ export interface MineScreenProps {
   progress: ProgressMap
   watchlist: string[]
   onRescan: () => void
+  onDirsSaved: (msg: string) => void
   onCopyLan: () => void
   onClearProgress: () => void
   onLogout: () => void
@@ -34,7 +38,17 @@ export interface MineScreenProps {
   onDetail: (m: Movie) => void
 }
 
-export function MineScreen({ data, movies, progress, watchlist, onRescan, onCopyLan, onClearProgress, onLogout, onBack, autoNext, onAutoNextChange, cardPreview, onCardPreviewChange, onPlay, onDetail }: MineScreenProps) {
+export function MineScreen({ data, movies, progress, watchlist, onRescan, onDirsSaved, onCopyLan, onClearProgress, onLogout, onBack, autoNext, onAutoNextChange, cardPreview, onCardPreviewChange, onPlay, onDetail }: MineScreenProps) {
+  const serverLib = data?.libraryDir ?? data?.libraryDirs?.[0] ?? data?.movieDirs?.[0] ?? ''
+  const serverShorts = data?.shortsDir ?? data?.shortsDirs?.[0] ?? ''
+  const [libPath, setLibPath] = useState(serverLib)
+  const [shortsPath, setShortsPath] = useState(serverShorts)
+  const [dirErr, setDirErr] = useState('')
+  const [savingDirs, setSavingDirs] = useState(false)
+
+  useEffect(() => { setLibPath(serverLib) }, [serverLib])
+  useEffect(() => { setShortsPath(serverShorts) }, [serverShorts])
+
   if (!data) {
     return (
       <div className="flex min-h-[60vh] items-center justify-center pb-28">
@@ -46,20 +60,37 @@ export function MineScreen({ data, movies, progress, watchlist, onRescan, onCopy
   const cont = continueList(movies, progress)
   const list = movies.filter((m) => watchlist.includes(m.id))
   const host = lanHost(data.lanUrls, typeof location !== 'undefined' ? location : undefined)
+  const dirtyDirs = libPath.trim() !== serverLib || shortsPath.trim() !== serverShorts
+
+  const submitDirs = async (e: FormEvent) => {
+    e.preventDefault()
+    if (savingDirs) return
+    setSavingDirs(true)
+    setDirErr('')
+    try {
+      await updateLibraryDirs(libPath.trim(), shortsPath.trim())
+      onDirsSaved('目录配置已保存并重新扫描')
+    } catch (err) {
+      setDirErr(err instanceof ApiError ? err.message : '保存目录失败，请确认路径存在')
+    } finally {
+      setSavingDirs(false)
+    }
+  }
+  const actorCount = data.actors?.length ?? 0
   const stats: Array<[string, string]> = [
     ['来源', data.source === 'disk' ? '硬盘影库' : '演示数据'],
     ['影片', `${movies.length} 部`],
-    ['演员', `${data.actors?.length ?? 0} 位`],
+    actorCount > 0 ? ['演员', `${actorCount} 位`] : ['我的片单', `${list.length} 部`],
     ['看到一半', `${cont.length} 部`],
   ]
 
   return (
-    <div className={PAGE_BOTTOM}>
+    <div className={cn('mx-auto max-w-[680px]', PAGE_BOTTOM)}>
       <PageTop title="我的" onBack={onBack} />
 
       <Group title="继续观看">
         {cont.length > 0 ? (
-          cont.map((m) => <ContinueRow key={m.id} m={m} p={progress[m.id]} onPlay={onPlay} />)
+          cont.map((m) => <ContinueRow key={m.id} m={m} p={workProgress(m, progress)} onPlay={onPlay} />)
         ) : (
           <Text>没有看到一半的影片</Text>
         )}
@@ -78,7 +109,7 @@ export function MineScreen({ data, movies, progress, watchlist, onRescan, onCopy
             </HRow>
           </div>
         ) : (
-          <Text>在详情或短视频里点片单按钮，想看的片子会收在这里</Text>
+          <Text>在影片详情里点片单按钮，想看的片子会收在这里</Text>
         )}
       </Group>
 
@@ -92,15 +123,56 @@ export function MineScreen({ data, movies, progress, watchlist, onRescan, onCopy
           ))}
         </div>
         <Pill onClick={onRescan} className="w-full"><RefreshCw size={20} />重新扫描</Pill>
+
+        <form onSubmit={submitDirs} className="mt-4 space-y-3 border-t border-m-line pt-4">
+          <div>
+            <label htmlFor="m-lib-dir" className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium text-m-fg-2">
+              <FolderOpen size={14} className="text-m-fg-3" />通用影库路径
+            </label>
+            <input
+              id="m-lib-dir"
+              value={libPath}
+              onChange={(e) => { setLibPath(e.target.value); if (dirErr) setDirErr('') }}
+              placeholder="影库 / 片源名称 / 片名 / 影片"
+              className="h-10 w-full rounded-lg bg-m-glass px-3 font-mono text-[12px] text-m-fg outline-none placeholder:font-sans placeholder:text-m-fg-3"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="m-shorts-dir" className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium text-m-fg-2">
+              <Clapperboard size={14} className="text-m-fg-3" />短视频路径
+            </label>
+            <input
+              id="m-shorts-dir"
+              value={shortsPath}
+              onChange={(e) => { setShortsPath(e.target.value); if (dirErr) setDirErr('') }}
+              placeholder="短视频 / 片源名称 / 作者 / 影片"
+              className="h-10 w-full rounded-lg bg-m-glass px-3 font-mono text-[12px] text-m-fg outline-none placeholder:font-sans placeholder:text-m-fg-3"
+            />
+          </div>
+
+          {dirErr && (
+            <p className="flex items-center gap-1.5 rounded-xl bg-m-accent/15 px-3 py-2 text-[12px] text-red-200">
+              <CircleAlert size={14} className="shrink-0 text-m-accent" />
+              <span>{dirErr}</span>
+            </p>
+          )}
+
+          {dirtyDirs && (
+            <Pill variant="solid" type="submit" disabled={savingDirs} className="h-10 w-full text-[14px]">
+              <Check size={16} />{savingDirs ? '保存中…' : '保存路径'}
+            </Pill>
+          )}
+        </form>
       </Group>
 
       <Group title="局域网地址">
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
-            <div className="text-[17px] font-semibold leading-[1.3] tracking-[.01em] text-m-fg tabular-nums">{host || '正在获取地址…'}</div>
-            <div className="mt-1 text-[13px] leading-[1.5] tracking-[.01em] text-m-fg-2">同一 Wi-Fi 下，其他设备打开这个地址</div>
+            <div className="truncate text-[17px] font-semibold leading-[1.3] tracking-[.01em] text-m-fg tabular-nums">{host || '正在获取地址…'}</div>
+            <div className="mt-1 text-[12px] leading-[1.45] tracking-[.01em] text-m-fg-2">同一 Wi-Fi 下其他设备可打开访问</div>
           </div>
-          <Pill onClick={onCopyLan}><Wifi size={20} />复制</Pill>
+          <Pill onClick={onCopyLan} className="h-10 px-3.5 text-[14px]"><Wifi size={16} />复制</Pill>
         </div>
       </Group>
 
@@ -144,17 +216,27 @@ function Text({ children }: { children: ReactNode }) {
   return <p className="pt-1 text-[15px] leading-[1.55] text-m-fg-2">{children}</p>
 }
 
-/** 继续观看一行：120×68 缩略图 + 片名 + 「剩 x，看到 y%」+ 3px 红色进度条 */
-function ContinueRow({ m, p, onPlay }: { m: Movie; p?: ProgressItem; onPlay: (m: Movie) => void }) {
+/** 继续观看一行：120×68 缩略图（进视野取当前进度帧）+ 片名 + 「分集 · 剩 x，看到 y%」+ 3px 红色进度条 */
+function ContinueRow({ m, p, onPlay }: { m: Movie; p?: ProgressItem & { episodeId?: string }; onPlay: (m: Movie) => void }) {
+  const [ref, inView] = useInView<HTMLButtonElement>(0.3)
   const rest = Math.max(0, (p?.duration || m.duration) - (p?.position || 0))
   const pct = p ? Math.round(progressPct(p)) : 0
+  const ep = p?.episodeId && m.episodes ? m.episodes.find((e) => e.id === p.episodeId) : undefined
+  const previewMovie = ep ? { ...m, id: ep.id, playable: ep.playable, format: ep.format } : m
+  const frame = !!p && inView && previewMovie.playable && previewMovie.format.toLowerCase() !== 'mkv'
   return (
-    <button type="button" onClick={() => onPlay(m)} className="flex min-h-[56px] w-full items-center gap-3 py-2 text-left text-m-fg active:opacity-75">
-      <Cover movie={m} kind="still" size="md" className="h-[68px] w-[120px] shrink-0 rounded-lg" sub={null} />
+    <button ref={ref} type="button" onClick={() => onPlay(m)} className="flex min-h-[56px] w-full items-center gap-3 py-2 text-left text-m-fg active:opacity-75">
+      <span className="relative h-[68px] w-[120px] shrink-0 overflow-hidden rounded-lg bg-m-surface">
+        {frame
+          ? <PreviewVideo movie={previewMovie} mode="frame" at={p?.position || 0} active className="h-full w-full" />
+          : <Cover movie={m} kind="still" size="md" className="h-full w-full" sub={null} />}
+      </span>
       <div className="min-w-0 flex-1">
         <div className="truncate text-[15px] font-medium leading-[1.35]">{m.title}</div>
-        <div className="mt-0.5 text-[12px] tracking-[.01em] text-m-fg-3">剩 {remainText(rest).replace(/^剩余 /, '')}，看到 {pct}%</div>
-        <div className="mt-2 h-[3px] overflow-hidden rounded-[2px] bg-white/14">
+        <div className="mt-0.5 truncate text-[12px] tracking-[.01em] text-m-fg-3">
+          {ep ? `${ep.label} · ` : ''}剩 {remainText(rest).replace(/^剩余 /, '')}，看到 {pct}%
+        </div>
+        <div className="mt-2 h-[3px] overflow-hidden rounded-[2px] bg-white/[.14]">
           <div className="h-full rounded-[2px] bg-m-accent" style={{ width: `${pct}%` }} />
         </div>
       </div>

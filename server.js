@@ -19,7 +19,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createMediaStore } from './server/store.js';
+import { createMediaCache, findManualCover } from './server/media-cache.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // 优先托管 React 构建产物 dist/；未构建时回退到旧版 public/
@@ -35,22 +38,32 @@ const fileConfig = (() => {
   }
 })();
 
-// 支持数组（config.json）或字符串（环境变量，多目录用系统分隔符）
-const toDirList = (raw, fallback) => {
-  const v = raw || fallback;
-  return (Array.isArray(v) ? v : String(v).split(path.delimiter)).map((d) => path.resolve(ROOT, d)).filter(Boolean);
+// 两个固定入口目录：通用影库（影库/片源名称/片名/影片本体）与短视频（短视频/片源名称/作者/影片本体）
+// 兼容旧配置字段 libraryDirs / movieDirs / shortsDirs 与环境变量 LIBRARY_DIR / SHORTS_DIR
+const resolveOptDir = (raw, fallback) => {
+  const v = Array.isArray(raw) ? raw[0] : raw;
+  if (v === '') return '';
+  const s = String(v ?? fallback ?? '').trim();
+  return s ? path.resolve(ROOT, s) : '';
 };
-// 两个根目录：常规影库（一级文件夹 = 大类，按目录逐级浏览）和短视频（一律进短视频流）
-// 兼容旧字段：movieDirs 等价于 libraryDirs；环境变量 LIBRARY_DIRS / MOVIE_DIRS / SHORTS_DIRS
-// 默认指向 npm run demo:videos 生成的演示影库（demo/动漫、demo/影片、demo/短视频），接真实硬盘时在 config.json 里改掉
-const libraryDirs = toDirList(process.env.LIBRARY_DIRS || process.env.MOVIE_DIRS || fileConfig.libraryDirs || fileConfig.movieDirs, [path.join(ROOT, 'demo', '动漫'), path.join(ROOT, 'demo', '影片')]);
-const shortsDirs = toDirList(process.env.SHORTS_DIRS || fileConfig.shortsDirs, [path.join(ROOT, 'demo', '短视频')]);
+const libraryDir = resolveOptDir(
+  process.env.LIBRARY_DIR ?? process.env.LIBRARY_DIRS ?? process.env.MOVIE_DIRS
+    ?? fileConfig.libraryDir ?? fileConfig.libraryDirs ?? fileConfig.movieDirs,
+  path.join(ROOT, 'demo', '影库'),
+);
+const shortsDir = resolveOptDir(
+  process.env.SHORTS_DIR ?? process.env.SHORTS_DIRS
+    ?? fileConfig.shortsDir ?? fileConfig.shortsDirs,
+  path.join(ROOT, 'demo', '短视频'),
+);
 
 const CONFIG = {
   port: Number(process.env.PORT || fileConfig.port || 8080),
-  libraryDirs,
-  shortsDirs,
-  movieDirs: libraryDirs,
+  libraryDir,
+  shortsDir,
+  get libraryDirs() { return this.libraryDir ? [this.libraryDir] : []; },
+  get shortsDirs() { return this.shortsDir ? [this.shortsDir] : []; },
+  get movieDirs() { return this.libraryDir ? [this.libraryDir] : []; },
   scanDepth: Number(fileConfig.scanDepth || 6),
   videoExts: new Set(
     (fileConfig.videoExts || [
@@ -58,11 +71,49 @@ const CONFIG = {
       'mkv', 'avi', 'flv', 'wmv', 'ts', 'm2ts', 'rmvb', 'mpg', 'mpeg', '3gp',
     ]).map((e) => e.toLowerCase())
   ),
+  dataDir: path.join(ROOT, 'data'),
+  cacheDir: path.resolve(ROOT, String(process.env.CACHE_DIR || fileConfig.cacheDir || '.cache')),
+  ffmpegPath: String(process.env.FFMPEG_PATH || fileConfig.ffmpegPath || '').trim(),
+  ffprobePath: String(process.env.FFPROBE_PATH || fileConfig.ffprobePath || '').trim(),
   progressFile: path.join(ROOT, 'data', 'progress.json'),
   metaFile: path.join(ROOT, 'data', 'metadata.json'),
   // 访问口令：环境变量优先；设为空字符串则关闭门禁
   accessPassword: process.env.FILMBOX_PASSWORD ?? (fileConfig.accessPassword ?? ''),
 };
+
+// 初始化增量索引库（Node 22.5+/24 原生 SQLite，旧版自动回退 JSON）与本机 SSD 媒体缓存引擎
+const mediaStore = await createMediaStore(CONFIG.dataDir);
+let libraryCache = null;
+
+function applyCachedMetaToMovie(movie, info) {
+  if (!movie || !info) return;
+  if (info.duration > 0) {
+    movie.duration = info.duration;
+    movie.durationText = info.duration >= 60 ? durationText(info.duration) : '';
+  }
+  if (info.resolution) movie.resolution = info.resolution;
+  if (info.hasThumb) {
+    movie.hasThumb = true;
+    movie.thumbUrl = `/api/thumb/${movie.id}`;
+  }
+  if (info.hasPreview) {
+    movie.hasPreview = true;
+    movie.previewUrl = `/api/preview/${movie.id}`;
+  }
+}
+
+const mediaCache = createMediaCache({
+  cacheDir: CONFIG.cacheDir,
+  runtimeDir: path.join(ROOT, 'runtime'),
+  store: mediaStore,
+  ffmpegPath: CONFIG.ffmpegPath,
+  ffprobePath: CONFIG.ffprobePath,
+  onMetadataUpdated(id, info) {
+    if (!libraryCache) return;
+    const target = libraryCache.movieById.get(id);
+    if (target) applyCachedMetaToMovie(target, info);
+  },
+});
 
 // ---------------------------------------------------------------- 访问口令与会话
 // 会话密钥持久化在 data/.session-secret（不进 Git），重启服务后已登录设备免重复输入
@@ -213,12 +264,11 @@ function durationText(sec) {
 }
 
 // ---------------------------------------------------------------- 目录扫描
-function inferCategory(name, relPath, size, allowShort = true) {
+function inferCategory(name, relPath) {
   const s = `${relPath} ${name}`.toLowerCase();
   if (/(s\d{1,2}e\d{1,2}|第\s*\d+\s*集|episode|season|季|全集)/.test(s)) return '剧集';
   if (/(纪录片|documentary|record|bbc|natgeo|国家地理)/.test(s)) return '纪录片';
   if (/(动画|动漫|anime|cartoon|animation|children|儿童)/.test(s)) return '动画';
-  if (allowShort && size < 120 * 1024 ** 2) return '短视频';
   return '电影';
 }
 
@@ -246,7 +296,6 @@ const CATEGORY_ALIASES = {
   '电视剧': '剧集', '剧集': '剧集', 'tv': '剧集', 'tvshows': '剧集', 'series': '剧集', 'drama': '剧集',
   '纪录片': '纪录片', '纪录': '纪录片', 'documentary': '纪录片', 'documentaries': '纪录片',
   '动画': '动画', '动漫': '动画', 'anime': '动画', 'cartoon': '动画', 'animation': '动画',
-  '短视频': '短视频', '短片': '短视频', 'shorts': '短视频',
 };
 
 function parseYear(name) {
@@ -279,8 +328,9 @@ function parseStandardMeta(rel, fileName) {
   const parts = rel.split(/[\\/]/);
   const category = CATEGORY_ALIASES[parts[0]] || CATEGORY_ALIASES[parts[0].toLowerCase()];
   if (!category) return null;
-  const workFolder = parts[1] || '';
-  const seasonFolder = parts[2] || '';
+  // 只有至少 3 段（来源/片名/文件）时 parts[1] 才是片名目录；少一层（来源/文件）直接按文件名解析
+  const workFolder = parts.length >= 3 ? parts[1] : '';
+  const seasonFolder = parts.length >= 4 ? parts[2] : '';
   const { title: workTitle, year } = parseYear(workFolder);
   const fileBase = path.basename(fileName, path.extname(fileName)).replace(/[._]+/g, ' ').trim();
   let title = workTitle;
@@ -334,32 +384,42 @@ function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
       const ext = path.extname(entry.name).slice(1).toLowerCase();
       const fileBase = path.basename(entry.name, path.extname(entry.name)).replace(/[._]+/g, ' ').trim();
       const std = parseStandardMeta(rel, entry.name);
-      // 标题：标准结构按层级；否则文件名（去掉末尾年份）；文件名只是集数标记（第01集 / S01E01）时用所在文件夹名当片名
+      // 路径层级语义：
+      // - 通用影库：影库 / 片源名称 / 片名 / 影片本体（可能多集）
+      // - 短视频：  短视频 / 片源名称 / 作者 / 影片本体（作者下多条独立短视频）
+      const metaKey = rel.split(path.sep).join('/');
+      const parts = metaKey.split('/');
+      const isShortRoot = opts.kind === 'shorts';
       const parsedFile = parseYear(fileBase);
+      const workFolderParsed = !isShortRoot && parts.length >= 3 ? parseYear(parts[1]) : { title: '', year: null };
       let title = std?.title || parsedFile.title || fileBase;
-      const category = opts.forceCategory || std?.category || inferCategory(fileBase, rel, stat.size, !!opts.allowShortBySize);
+      // 只有配置在 shortsDir 中的目录才归类为短视频，常规影库绝不误判
+      const category = isShortRoot ? '短视频' : (std?.category || inferCategory(fileBase, rel));
       // 年份只认目录名 / 文件名里写的，不拿文件创建时间冒充
-      const year = std?.year || parsedFile.year || null;
+      const year = std?.year || parsedFile.year || workFolderParsed.year || null;
       let season = std?.season ?? null;
       let episode = std?.episode ?? null;
-      if (!std && isEpisodeName(fileBase)) {
-        const folder = path.basename(path.dirname(rel));
+      if (!isShortRoot && !std && isEpisodeName(fileBase)) {
+        const folder = parts.length >= 3 ? workFolderParsed.title : path.basename(path.dirname(rel));
         if (folder && folder !== rel) {
           title = folder;
           const ep = parseSeasonEpisode(fileBase) || (fileBase.match(/^(?:ep?)?(\d{1,3})$/i) ? { season: 1, episode: Number(RegExp.$1) } : null);
           season = ep?.season ?? 1; episode = ep?.episode ?? null;
         }
       }
-      const estDuration = Math.round(stat.size / (category === '短视频' ? 500000 : 700000));
+      const estDuration = Math.round(stat.size / (isShortRoot ? 500000 : 700000));
       const palette = PALETTE[hashId(rel).charCodeAt(0) % PALETTE.length];
       const desc = season && episode
         ? `第 ${season} 季 · 第 ${episode} 集`
         : '来自本地硬盘的影片';
       // 演员信息：优先按相对路径精确匹配，退化到按文件名匹配
-      const metaKey = rel.split(path.sep).join('/');
       const actors = metadata[metaKey]?.actors || metadata[path.basename(metaKey)]?.actors || [];
+      const studio = parts.length >= 2 ? parts[0] : null;
+      const author = isShortRoot && parts.length >= 3 ? parts[1] : null;
+      // 统一以 POSIX 相对路径算 id，确保 Windows 与 macOS/Linux 上扫盘与目录浏览的 id 完全一致
+      const id = hashId(metaKey);
       results.push({
-        id: hashId(rel),
+        id,
         title,
         original: '',
         year,
@@ -387,8 +447,12 @@ function scanMovieDir(dir, depth, results, baseDir, metadata, opts = {}) {
         root: opts.root ?? null,
         rel: metaKey,
         dir: path.dirname(metaKey) === '.' ? '' : path.dirname(metaKey),
-        // 按约定：根目录下第二层文件夹 = 来源（片商 / 分类 / 作者 / 其他）
-        studio: metaKey.includes('/') ? metaKey.split('/')[0] : null,
+        studio,
+        author,
+        hasThumb: false,
+        hasPreview: false,
+        thumbUrl: null,
+        previewUrl: null,
       });
     }
   }
@@ -402,12 +466,12 @@ function readMetadata() {
   }
 }
 
-/** 根目录列表：常规影库在前，短视频在后；id 就是序号，目录浏览接口用它定位 */
+/** 两个固定入口目录：0 = 通用影库，1 = 短视频；磁盘上其它杂文件夹不扫描 */
 function libraryRoots() {
-  return [
-    ...CONFIG.libraryDirs.map((dir, i) => ({ id: i, kind: 'library', dir })),
-    ...CONFIG.shortsDirs.map((dir, i) => ({ id: CONFIG.libraryDirs.length + i, kind: 'shorts', dir })),
-  ];
+  const out = [];
+  if (CONFIG.libraryDir) out.push({ id: 0, kind: 'library', dir: CONFIG.libraryDir });
+  if (CONFIG.shortsDir) out.push({ id: 1, kind: 'shorts', dir: CONFIG.shortsDir });
+  return out;
 }
 
 function scanAllMovies() {
@@ -417,12 +481,94 @@ function scanAllMovies() {
   for (const root of libraryRoots()) {
     if (!fs.existsSync(root.dir)) continue;
     scanMovieDir(root.dir, CONFIG.scanDepth, results, root.dir, metadata, {
-      root: root.id, forceCategory: root.kind === 'shorts' ? '短视频' : null,
+      root: root.id, kind: root.kind,
     });
   }
   // 去重
   const unique = results.filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)));
+
+  // 增量同步至 SQLite/JSON 索引：未改动文件直接复用 ffprobe 真实时长/分辨率与本机 SSD 缓存标记
+  const { records, changedIds, removedIds } = mediaStore.syncScanned(
+    unique.map((m) => ({
+      id: m.id,
+      rootId: m.root ?? 0,
+      rel: m.rel,
+      fullPath: m.path,
+      size: m.size,
+      mtimeMs: m.addedAt,
+    })),
+  );
+  for (const staleId of [...changedIds, ...removedIds]) {
+    mediaCache.removeCache(staleId);
+  }
+
+  for (const m of unique) {
+    const rec = records.get(m.id);
+    if (rec && rec.probeStatus === 'done') {
+      if (rec.duration > 0) {
+        m.duration = rec.duration;
+        m.durationText = rec.duration >= 60 ? durationText(rec.duration) : '';
+      }
+      if (rec.resolution) m.resolution = rec.resolution;
+    }
+    const allowFolderCover = (m.dir || '').includes('/');
+    const hasManualCover = Boolean(findManualCover(m.path, allowFolderCover));
+    const hasCachedThumb = mediaCache.hasThumbFile(m.id);
+    const hasCachedPreview = mediaCache.hasPreviewFile(m.id);
+    m.hasThumb = hasManualCover || hasCachedThumb;
+    m.hasPreview = hasCachedPreview;
+    // 有手动封面、已缓存或本机装有 ffmpeg 时，前端直接走服务端 /api/thumb/:id（零浏览器 4K 抽帧）
+    m.thumbUrl = (m.hasThumb || mediaCache.ffmpegAvailable) ? `/api/thumb/${m.id}` : null;
+    // 常规影库有缓存预览或装有 ffmpeg 时，首页静音预览走轻量 720p 短片
+    m.previewUrl = (m.category !== '短视频' && (hasCachedPreview || mediaCache.ffmpegAvailable))
+      ? `/api/preview/${m.id}`
+      : null;
+  }
+
   return groupCollections(unique);
+}
+
+/** 刷新内存媒体索引缓存，并在后台触发增量预热（不阻塞请求） */
+function refreshLibraryCache({ warmup = true } = {}) {
+  const movies = scanAllMovies();
+  const movieById = new Map();
+  for (const m of movies) movieById.set(m.id, m);
+
+  const roots = libraryRoots().filter((r) => fs.existsSync(r.dir));
+  const isDemo = libraryRoots().some((r) => fs.existsSync(path.join(r.dir, '.demo-library')) || fs.existsSync(path.join(path.dirname(r.dir), '.demo-library')));
+  const categories = ['全部', ...new Set(movies.map((m) => m.category))];
+  const actors = [...new Set(movies.flatMap((m) => m.actors || []))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  const folders = roots.map((r) => ({
+    root: r.id,
+    entries: fs.readdirSync(r.dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .map((e) => {
+        let count = 0;
+        try { count = fs.readdirSync(path.join(r.dir, e.name)).filter((n) => !n.startsWith('.')).length; } catch { /* 忽略 */ }
+        return { name: e.name, rel: e.name, count };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
+  }));
+
+  libraryCache = {
+    movies,
+    movieById,
+    roots,
+    folders,
+    categories,
+    actors,
+    isDemo,
+    builtAt: Date.now(),
+  };
+
+  if (warmup && (mediaCache.ffmpegAvailable || mediaCache.ffprobeAvailable)) {
+    mediaCache.enqueueWarmup(movies.filter((m) => !m.episodes?.length && m.path));
+  }
+  return libraryCache;
+}
+
+function getLibraryCache() {
+  return libraryCache || refreshLibraryCache();
 }
 
 /** 集数标记 → 「第 N 集」/「S1E1」；纯数字当集号；其它用文件名 */
@@ -447,15 +593,16 @@ function episodeLabel(base) {
 function groupCollections(list) {
   const byDir = new Map();
   for (const m of list) {
-    if (!m.dir) continue; // dir 是根内相对文件夹；深度 ≥ 2（根/来源/合集文件夹）才可能是合集
+    if (!m.dir || m.category === '短视频') continue; // 短视频每条独立刷，不合并成合集；常规影库深度 ≥ 2 才是合集
     const depth = m.dir.split('/').length;
     if (depth < 2) continue;
-    if (!byDir.has(m.dir)) byDir.set(m.dir, []);
-    byDir.get(m.dir).push(m);
+    const key = `${m.root}:${m.dir}`;
+    if (!byDir.has(key)) byDir.set(key, { root: m.root, dir: m.dir, files: [] });
+    byDir.get(key).files.push(m);
   }
   const collate = new Intl.Collator('zh-CN', { numeric: true });
   const children = new Set();
-  for (const [dir, files] of byDir) {
+  for (const { dir, files } of byDir.values()) {
     if (files.length < 2) continue;
     files.sort((a, b) => collate.compare(path.basename(a.rel), path.basename(b.rel)));
     const title = path.basename(dir);
@@ -486,7 +633,7 @@ function groupCollections(list) {
       size: files.reduce((n, f) => n + f.size, 0),
       sizeText: formatBytes(files.reduce((n, f) => n + f.size, 0)),
       format: first.format,
-      resolution: '—',
+      resolution: first.resolution || '—',
       rating: null,
       emoji: '📺',
       colors: first.colors,
@@ -499,6 +646,10 @@ function groupCollections(list) {
       rel: dir,
       dir,
       studio: first.studio,
+      hasThumb: first.hasThumb,
+      hasPreview: first.hasPreview,
+      thumbUrl: first.thumbUrl,
+      previewUrl: first.previewUrl,
       episodes,
       parentId: null,
     });
@@ -595,46 +746,93 @@ function serveStatic(req, res, urlPath, url, authenticated) {
   });
 }
 
+// 单次无上限 Range (bytes=START-) 的最大分片大小（8MB），防止 4K 几十 GB 文件拖动时无效预读
+const MAX_OPEN_RANGE_CHUNK = 8 * 1024 * 1024;
+
+function streamFileWithRange(req, res, filePath, opts = {}) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('文件不存在');
+  }
+  const range = req.headers.range;
+  const headers = {
+    'Accept-Ranges': 'bytes',
+    'Content-Type': opts.contentType || mimeOf(filePath),
+    'Cache-Control': opts.cacheControl || 'no-cache',
+  };
+
+  let status = 200;
+  let start = 0;
+  let end = stat.size - 1;
+
+  if (range) {
+    const match = /bytes=(\d*)-(\d*)/.exec(range);
+    if (!match) {
+      res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
+      return res.end();
+    }
+    const rawStart = match[1];
+    const rawEnd = match[2];
+    start = rawStart ? parseInt(rawStart, 10) : 0;
+    if (rawEnd) {
+      end = parseInt(rawEnd, 10);
+    } else if (opts.capOpenRange && stat.size > MAX_OPEN_RANGE_CHUNK * 2) {
+      end = Math.min(stat.size - 1, start + MAX_OPEN_RANGE_CHUNK - 1);
+    } else {
+      end = stat.size - 1;
+    }
+    if (Number.isNaN(start) || Number.isNaN(end) || start >= stat.size || start > end) {
+      res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
+      return res.end();
+    }
+    if (end >= stat.size) end = stat.size - 1;
+    status = 206;
+    headers['Content-Range'] = `bytes ${start}-${end}/${stat.size}`;
+  }
+
+  const chunk = Math.max(0, end - start + 1);
+  res.writeHead(status, { ...headers, 'Content-Length': chunk });
+
+  // HEAD 请求只回响应头，不打开磁盘流
+  if (req.method === 'HEAD' || chunk === 0) return res.end();
+
+  const stream = fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 });
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (opts.trackPlayback) mediaCache.endStream();
+  };
+  if (opts.trackPlayback) mediaCache.beginStream();
+
+  res.on('close', () => {
+    stream.destroy();
+    release();
+  });
+  stream.on('end', release);
+  stream.on('error', () => {
+    release();
+    if (!res.headersSent) res.writeHead(500);
+    if (!res.writableEnded) res.end();
+  });
+  stream.pipe(res);
+}
+
 function serveVideo(req, res, id) {
-  // 硬盘没有这部片时，再找演示片库（演示片有真实文件才能播）
-  const movie = scanAllMovies().find((m) => m.id === id);
+  // O(1) 内存索引查片（彻底避免每次 Range 请求全盘扫外接硬盘）
+  const movie = getLibraryCache().movieById.get(id);
   if (!movie || !movie.path || !fs.existsSync(movie.path)) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('影片不存在');
   }
-  const stat = fs.statSync(movie.path);
-  const range = req.headers.range;
-  const headers = {
-    'Accept-Ranges': 'bytes',
-    'Content-Type': mimeOf(movie.path),
-    'Cache-Control': 'no-cache',
-  };
-
-  if (!range) {
-    res.writeHead(200, { ...headers, 'Content-Length': stat.size });
-    return fs.createReadStream(movie.path).pipe(res);
-  }
-
-  const match = /bytes=(\d*)-(\d*)/.exec(range);
-  if (!match) {
-    res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
-    return res.end();
-  }
-  let start = match[1] ? parseInt(match[1], 10) : 0;
-  let end = match[2] ? parseInt(match[2], 10) : stat.size - 1;
-  if (Number.isNaN(start)) start = 0;
-  if (Number.isNaN(end) || end >= stat.size) end = stat.size - 1;
-  if (start >= stat.size || start > end) {
-    res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
-    return res.end();
-  }
-  const chunk = end - start + 1;
-  res.writeHead(206, {
-    ...headers,
-    'Content-Range': `bytes ${start}-${end}/${stat.size}`,
-    'Content-Length': chunk,
+  return streamFileWithRange(req, res, movie.path, {
+    capOpenRange: true,
+    trackPlayback: true,
+    cacheControl: 'no-cache',
   });
-  fs.createReadStream(movie.path, { start, end }).pipe(res);
 }
 
 function readBody(req) {
@@ -720,33 +918,147 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/movies' && req.method === 'GET') {
-      const movies = scanAllMovies();
-      // 根目录（或其上级）里有 .demo-library 标记 = 用的是生成的演示影库
-      const isDemo = libraryRoots().some((r) => fs.existsSync(path.join(r.dir, '.demo-library')) || fs.existsSync(path.join(path.dirname(r.dir), '.demo-library')));
-      const categories = ['全部', ...new Set(movies.map((m) => m.category))];
-      const actors = [...new Set(movies.flatMap((m) => m.actors || []))].sort((a, b) => a.localeCompare(b, 'zh-CN'));
-      const roots = libraryRoots().filter((r) => fs.existsSync(r.dir));
+      const forceRefresh = url.searchParams.get('refresh') === '1';
+      const snap = forceRefresh ? refreshLibraryCache() : getLibraryCache();
       return sendJson(res, {
-        movies: movies.map(({ path: _p, ...m }) => m),
-        roots: roots.map((r) => ({ id: r.id, kind: r.kind, name: path.basename(r.dir) || r.dir })),
-        // 每个根目录下的一级文件夹（首页「影库目录」直接列这些）
-        folders: roots.map((r) => ({
-          root: r.id,
-          entries: fs.readdirSync(r.dir, { withFileTypes: true })
-            .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
-            .map((e) => {
-              let count = 0;
-              try { count = fs.readdirSync(path.join(r.dir, e.name)).filter((n) => !n.startsWith('.')).length; } catch { /* 忽略 */ }
-              return { name: e.name, rel: e.name, count };
-            })
-            .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
-        })),
-        categories,
-        actors,
-        source: isDemo ? 'demo' : 'disk',
-        movieDirs: CONFIG.movieDirs,
-        total: movies.length,
+        movies: snap.movies.map(({ path: _p, ...m }) => m),
+        roots: snap.roots.map((r) => ({ id: r.id, kind: r.kind, name: path.basename(r.dir) || r.dir })),
+        folders: snap.folders,
+        categories: snap.categories,
+        actors: snap.actors,
+        source: snap.isDemo ? 'demo' : 'disk',
+        movieDirs: CONFIG.libraryDirs,
+        libraryDir: CONFIG.libraryDir,
+        shortsDir: CONFIG.shortsDir,
+        libraryDirs: CONFIG.libraryDirs,
+        shortsDirs: CONFIG.shortsDirs,
+        total: snap.movies.length,
         lanUrls: lanUrls(),
+        capabilities: {
+          engine: mediaStore.engine,
+          ffmpeg: mediaCache.ffmpegAvailable,
+          ffprobe: mediaCache.ffprobeAvailable,
+        },
+      });
+    }
+
+    // 本机 SSD 静态封面图：手动封面优先，其次 .cache/thumbs/<id>.jpg，缺失时由 ffmpeg 极速按需抽帧
+    if (p.startsWith('/api/thumb/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const id = decodeURIComponent(p.slice('/api/thumb/'.length));
+      const movie = getLibraryCache().movieById.get(id);
+      if (!movie || !movie.path) {
+        res.writeHead(404);
+        return res.end();
+      }
+      const thumbFile = await mediaCache.ensureThumb(movie);
+      if (!thumbFile || !fs.existsSync(thumbFile)) {
+        res.writeHead(404);
+        return res.end();
+      }
+      const stat = fs.statSync(thumbFile);
+      const etag = `"${stat.size}-${Math.round(stat.mtimeMs)}"`;
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304, { ETag: etag, 'Cache-Control': 'public, max-age=604800' });
+        return res.end();
+      }
+      res.writeHead(200, {
+        'Content-Type': mimeOf(thumbFile),
+        'Content-Length': stat.size,
+        'Cache-Control': 'public, max-age=604800',
+        ETag: etag,
+      });
+      if (req.method === 'HEAD') return res.end();
+      const s = fs.createReadStream(thumbFile);
+      res.on('close', () => s.destroy());
+      s.on('error', () => { if (!res.writableEnded) res.end(); });
+      return s.pipe(res);
+    }
+
+    // 本机 SSD 静音动态预览短片（约 300~500KB，彻底避免首页预览拉 4K 原流）
+    if (p.startsWith('/api/preview/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const id = decodeURIComponent(p.slice('/api/preview/'.length));
+      const movie = getLibraryCache().movieById.get(id);
+      if (!movie || !movie.path) {
+        res.writeHead(404);
+        return res.end();
+      }
+      const previewFile = await mediaCache.ensurePreview(movie);
+      if (!previewFile || !fs.existsSync(previewFile)) {
+        res.writeHead(404);
+        return res.end();
+      }
+      return streamFileWithRange(req, res, previewFile, {
+        contentType: 'video/mp4',
+        cacheControl: 'public, max-age=604800',
+        trackPlayback: false,
+      });
+    }
+
+    // 索引与缓存状态 / 预热 / 清理
+    if (p === '/api/cache/status' && req.method === 'GET') {
+      const st = mediaCache.status();
+      return sendJson(res, { ...st, cacheSizeText: formatBytes(st.cacheBytes) });
+    }
+
+    if (p === '/api/cache/warm' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const snap = getLibraryCache();
+      const added = mediaCache.enqueueWarmup(
+        snap.movies.filter((m) => !m.episodes?.length && m.path),
+        { includePreviews: body.includePreviews !== false },
+      );
+      return sendJson(res, { ok: true, queued: added, status: mediaCache.status() });
+    }
+
+    if (p === '/api/cache/clear' && req.method === 'POST') {
+      mediaCache.clearAll();
+      refreshLibraryCache({ warmup: false });
+      return sendJson(res, { ok: true, status: mediaCache.status() });
+    }
+
+    // 热更新双入口路径配置（通用影库 libraryDir + 短视频 shortsDir），写回 config.json 立即生效
+    if (p === '/api/config/dirs' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const pickOne = (single, list) => {
+        const raw = single !== undefined ? single : (Array.isArray(list) ? list[0] : '');
+        const s = String(raw || '').trim();
+        return s ? path.resolve(ROOT, s) : '';
+      };
+      const nextLib = pickOne(body.libraryDir, body.libraryDirs);
+      const nextShorts = pickOne(body.shortsDir, body.shortsDirs);
+
+      for (const d of [nextLib, nextShorts].filter(Boolean)) {
+        if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) {
+          return sendJson(res, { error: `目录不存在或不是文件夹：${d}` }, 400);
+        }
+      }
+      if (nextLib && nextShorts && (nextLib === nextShorts || isInside(nextLib, nextShorts) || isInside(nextShorts, nextLib))) {
+        return sendJson(res, { error: '通用影库与短视频目录不能相同或互相包含' }, 400);
+      }
+
+      CONFIG.libraryDir = nextLib;
+      CONFIG.shortsDir = nextShorts;
+
+      const cfgPath = path.join(ROOT, 'config.json');
+      let diskCfg = {};
+      try { diskCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch { /* 新建 */ }
+      const toStore = (d) => (!d ? '' : (isInside(d, ROOT) ? `./${path.relative(ROOT, d).split(path.sep).join('/')}` : d));
+      diskCfg.libraryDir = toStore(nextLib);
+      diskCfg.shortsDir = toStore(nextShorts);
+      delete diskCfg.libraryDirs;
+      delete diskCfg.shortsDirs;
+      delete diskCfg.movieDirs;
+      const tmpCfg = `${cfgPath}.tmp`;
+      fs.writeFileSync(tmpCfg, JSON.stringify(diskCfg, null, 2) + '\n', 'utf8');
+      fs.renameSync(tmpCfg, cfgPath);
+      refreshLibraryCache();
+
+      return sendJson(res, {
+        ok: true,
+        libraryDir: CONFIG.libraryDir,
+        shortsDir: CONFIG.shortsDir,
+        libraryDirs: CONFIG.libraryDirs,
+        shortsDirs: CONFIG.shortsDirs,
       });
     }
 
@@ -779,6 +1091,224 @@ const server = http.createServer(async (req, res) => {
       const collate = new Intl.Collator('zh-CN', { numeric: true });
       entries.sort((a, b) => (a.kind === b.kind ? collate.compare(a.name, b.name) : a.kind === 'dir' ? -1 : 1));
       return sendJson(res, { root: { id: root.id, kind: root.kind, name: path.basename(root.dir) || root.dir }, path: relDir, entries });
+    }
+
+    // ---------------------------------------------------------------- 文件与文件夹管理 API
+    // 严格限制在配置的根目录内操作，防路径越界与符号链接逃逸，并同步迁移播放进度。
+    if (p.startsWith('/api/fs/')) {
+      const roots = libraryRoots().filter((r) => fs.existsSync(r.dir));
+      const collate = new Intl.Collator('zh-CN', { numeric: true });
+      const toPosix = (s) => s.split(path.sep).join('/');
+
+      const validateName = (rawName) => {
+        const name = String(rawName ?? '').trim();
+        if (!name || name === '.' || name === '..' || name.startsWith('.')) return null;
+        if (/[/\\\x00-\x1f]/.test(name)) return null;
+        return name;
+      };
+
+      const resolveInRoot = (rootId, rel, allowRoot = false) => {
+        const root = roots.find((r) => String(r.id) === String(rootId));
+        if (!root) return { error: '根目录不存在', status: 404 };
+        const cleanRel = String(rel || '').replace(/^[/\\]+/, '');
+        const full = cleanRel ? path.resolve(root.dir, cleanRel) : root.dir;
+        const ok = allowRoot ? (full === root.dir || isInside(full, root.dir)) : isInside(full, root.dir);
+        if (!ok) return { error: '路径越界', status: 403 };
+        if (fs.existsSync(full)) {
+          try {
+            const realRoot = fs.realpathSync(root.dir);
+            const realFull = fs.realpathSync(full);
+            const realOk = allowRoot ? (realFull === realRoot || isInside(realFull, realRoot)) : isInside(realFull, realRoot);
+            if (!realOk) return { error: '路径越界', status: 403 };
+          } catch {
+            return { error: '无法访问路径', status: 403 };
+          }
+        }
+        return { root, full, rel: toPosix(path.relative(root.dir, full)) };
+      };
+
+      const collectVideos = (baseDir, targetFull, out = []) => {
+        let st;
+        try { st = fs.lstatSync(targetFull); } catch { return out; }
+        if (st.isSymbolicLink()) return out;
+        if (st.isFile()) {
+          if (CONFIG.videoExts.has(path.extname(targetFull).slice(1).toLowerCase())) {
+            out.push(toPosix(path.relative(baseDir, targetFull)));
+          }
+          return out;
+        }
+        if (st.isDirectory()) {
+          let list;
+          try { list = fs.readdirSync(targetFull, { withFileTypes: true }); } catch { return out; }
+          for (const e of list) {
+            if (e.name.startsWith('.')) continue;
+            collectVideos(baseDir, path.join(targetFull, e.name), out);
+          }
+        }
+        return out;
+      };
+
+      const migrateProgress = (pairs, dstRoot = null) => {
+        if (!pairs.length) return;
+        const all = readProgress();
+        let changed = false;
+        for (const [oldRel, newRel] of pairs) {
+          const oldId = hashId(oldRel);
+          if (newRel) {
+            const newId = hashId(newRel);
+            if (dstRoot) {
+              const newFull = path.join(dstRoot.dir, ...newRel.split('/'));
+              mediaStore.migrateEntry(oldId, { id: newId, rootId: dstRoot.id, rel: newRel, fullPath: newFull });
+            }
+            mediaCache.migrateCache(oldId, newId);
+            if (all[oldId] && newId !== oldId) {
+              all[newId] = { ...all[oldId], title: path.basename(newRel, path.extname(newRel)) };
+              delete all[oldId];
+              changed = true;
+            }
+          } else {
+            mediaStore.migrateEntry(oldId, null);
+            mediaCache.removeCache(oldId);
+            if (all[oldId]) {
+              delete all[oldId];
+              changed = true;
+            }
+          }
+        }
+        if (changed) writeProgress(all);
+      };
+
+      const movePath = (src, dst) => {
+        try {
+          fs.renameSync(src, dst);
+        } catch (err) {
+          if (err && err.code === 'EXDEV') {
+            fs.cpSync(src, dst, { recursive: true });
+            fs.rmSync(src, { recursive: true, force: true });
+          } else {
+            throw err;
+          }
+        }
+      };
+
+      // 1. 列出全部根目录的文件夹树（移动目标选择器用）
+      if (p === '/api/fs/dirs' && req.method === 'GET') {
+        const listDirs = (baseDir, curDir, depth, out) => {
+          if (depth > CONFIG.scanDepth) return;
+          let items;
+          try { items = fs.readdirSync(curDir, { withFileTypes: true }); } catch { return; }
+          const dirs = items.filter((e) => e.isDirectory() && !e.name.startsWith('.')).sort((a, b) => collate.compare(a.name, b.name));
+          for (const d of dirs) {
+            const full = path.join(curDir, d.name);
+            const rel = toPosix(path.relative(baseDir, full));
+            out.push({ name: d.name, rel, depth });
+            listDirs(baseDir, full, depth + 1, out);
+          }
+        };
+        return sendJson(res, {
+          roots: roots.map((r) => {
+            const dirs = [];
+            listDirs(r.dir, r.dir, 1, dirs);
+            return { id: r.id, kind: r.kind, name: path.basename(r.dir) || r.dir, dirs };
+          }),
+        });
+      }
+
+      // 2. 新建文件夹
+      if (p === '/api/fs/mkdir' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const name = validateName(body.name);
+        if (!name) return sendJson(res, { error: '文件夹名称不合法' }, 400);
+        const parent = resolveInRoot(body.root, body.path || '', true);
+        if (parent.error) return sendJson(res, { error: parent.error }, parent.status);
+        if (!fs.existsSync(parent.full) || !fs.statSync(parent.full).isDirectory()) {
+          return sendJson(res, { error: '父目录不存在' }, 404);
+        }
+        const target = path.join(parent.full, name);
+        if (!isInside(target, parent.root.dir)) return sendJson(res, { error: '路径越界' }, 403);
+        if (fs.existsSync(target)) return sendJson(res, { error: '同名文件夹已存在' }, 409);
+        fs.mkdirSync(target);
+        refreshLibraryCache({ warmup: false });
+        return sendJson(res, { ok: true, rel: toPosix(path.relative(parent.root.dir, target)) });
+      }
+
+      // 3. 重命名文件或文件夹
+      if (p === '/api/fs/rename' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const rawNew = validateName(body.newName);
+        if (!rawNew) return sendJson(res, { error: '名称不合法，不能包含斜杠或以点开头' }, 400);
+        const src = resolveInRoot(body.root, body.rel, false);
+        if (src.error) return sendJson(res, { error: src.error }, src.status);
+        if (!fs.existsSync(src.full)) return sendJson(res, { error: '目标不存在' }, 404);
+        const stat = fs.lstatSync(src.full);
+        const origExt = stat.isFile() ? path.extname(src.full) : '';
+        const finalName = stat.isFile() && origExt && !path.extname(rawNew) ? `${rawNew}${origExt}` : rawNew;
+        const dstFull = path.join(path.dirname(src.full), finalName);
+        if (!isInside(dstFull, src.root.dir)) return sendJson(res, { error: '路径越界' }, 403);
+        if (dstFull === src.full) return sendJson(res, { ok: true, newRel: src.rel });
+        if (dstFull.toLowerCase() !== src.full.toLowerCase() && fs.existsSync(dstFull)) {
+          return sendJson(res, { error: '已存在同名文件或文件夹' }, 409);
+        }
+        const oldVideos = collectVideos(src.root.dir, src.full);
+        fs.renameSync(src.full, dstFull);
+        const newRel = toPosix(path.relative(src.root.dir, dstFull));
+        const pairs = oldVideos.map((vRel) => {
+          const suffix = vRel === src.rel ? '' : vRel.slice(src.rel.length);
+          return [vRel, `${newRel}${suffix}`];
+        });
+        migrateProgress(pairs, src.root);
+        refreshLibraryCache({ warmup: false });
+        return sendJson(res, { ok: true, newRel, name: finalName });
+      }
+
+      // 4. 移动文件或文件夹（支持跨根目录 / 跨磁盘）
+      if (p === '/api/fs/move' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const src = resolveInRoot(body.srcRoot, body.srcRel, false);
+        if (src.error) return sendJson(res, { error: src.error }, src.status);
+        if (!fs.existsSync(src.full)) return sendJson(res, { error: '源文件或文件夹不存在' }, 404);
+        const dstDir = resolveInRoot(body.dstRoot, body.dstDir || '', true);
+        if (dstDir.error) return sendJson(res, { error: dstDir.error }, dstDir.status);
+        if (!fs.existsSync(dstDir.full) || !fs.statSync(dstDir.full).isDirectory()) {
+          return sendJson(res, { error: '目标文件夹不存在' }, 404);
+        }
+        const stat = fs.lstatSync(src.full);
+        if (stat.isDirectory() && (dstDir.full === src.full || isInside(dstDir.full, src.full))) {
+          return sendJson(res, { error: '不能将文件夹移动到自身或其子文件夹内' }, 400);
+        }
+        const dstFull = path.join(dstDir.full, path.basename(src.full));
+        if (dstFull === src.full) {
+          return sendJson(res, { ok: true, newRoot: dstDir.root.id, newRel: src.rel });
+        }
+        if (fs.existsSync(dstFull)) {
+          return sendJson(res, { error: '目标文件夹中已存在同名项' }, 409);
+        }
+        const oldVideos = collectVideos(src.root.dir, src.full);
+        movePath(src.full, dstFull);
+        const newRel = toPosix(path.relative(dstDir.root.dir, dstFull));
+        const pairs = oldVideos.map((vRel) => {
+          const suffix = vRel === src.rel ? '' : vRel.slice(src.rel.length);
+          return [vRel, `${newRel}${suffix}`];
+        });
+        migrateProgress(pairs, dstDir.root);
+        refreshLibraryCache({ warmup: false });
+        return sendJson(res, { ok: true, newRoot: dstDir.root.id, newRel });
+      }
+
+      // 5. 删除文件或文件夹
+      if (p === '/api/fs/delete' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req)) || '{}');
+        const target = resolveInRoot(body.root, body.rel, false);
+        if (target.error) return sendJson(res, { error: target.error }, target.status);
+        if (!fs.existsSync(target.full)) return sendJson(res, { error: '目标不存在' }, 404);
+        const oldVideos = collectVideos(target.root.dir, target.full);
+        fs.rmSync(target.full, { recursive: true, force: true });
+        migrateProgress(oldVideos.map((vRel) => [vRel, null]));
+        refreshLibraryCache({ warmup: false });
+        return sendJson(res, { ok: true });
+      }
+
+      return sendJson(res, { error: '不支持的文件操作' }, 404);
     }
 
     if (p === '/api/progress' && req.method === 'GET') {
@@ -831,17 +1361,31 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(CONFIG.port, '0.0.0.0', () => {
-  const count = scanAllMovies().length;
+  const snap = refreshLibraryCache();
+  const count = snap.movies.length;
   console.log('\n  影片盒子已启动');
   console.log('  ─────────────────────────────────────────');
   console.log(`  本机访问：   http://localhost:${CONFIG.port}`);
   for (const ip of localIPs()) console.log(`  局域网访问： http://${ip}:${CONFIG.port}`);
   console.log(`  影片目录：   ${CONFIG.movieDirs.join(', ')}`);
-  console.log(`  扫描结果：   ${count > 0 ? `${count} 部影片` : '未发现影片（在 config.json 里把 libraryDirs / shortsDirs 指向你的目录，或运行 npm run demo:videos 生成演示影库）'}`);
+  console.log(`  扫描结果：   ${count > 0 ? `${count} 部影片` : '未发现影片（在 config.json 里把 libraryDir / shortsDir 指向你的目录，或运行 npm run demo:videos 生成演示影库）'}`);
+  console.log(`  索引引擎：   ${mediaStore.engine.toUpperCase()}（${mediaCache.ffmpegAvailable ? 'ffmpeg 已就绪，已启用服务端封面/预览缓存' : '未检测到 ffmpeg，前端自动回退抽帧'}）`);
   if (AUTH_ENABLED) {
     console.log(`  访问口令：   ${CONFIG.accessPassword}${CONFIG.accessPassword === 'filmbox' ? '  ← 默认口令，请在 config.json 修改' : ''}`);
   } else {
     console.log('  访问口令：   未启用（config.json 的 accessPassword 为空）');
   }
-  console.log('  停止服务：   Ctrl + C\n');
+  console.log('  停止服务：   Ctrl + C 或直接关闭此窗口\n');
+  if (process.argv.includes('--open')) {
+    const localUrl = `http://localhost:${CONFIG.port}`;
+    try {
+      if (process.platform === 'win32') {
+        spawn('cmd', ['/c', 'start', '', localUrl], { windowsHide: true, stdio: 'ignore' }).unref();
+      } else if (process.platform === 'darwin') {
+        spawn('open', [localUrl], { stdio: 'ignore' }).unref();
+      } else {
+        spawn('xdg-open', [localUrl], { stdio: 'ignore' }).unref();
+      }
+    } catch { /* 忽略无法唤起浏览器的情况 */ }
+  }
 });

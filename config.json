@@ -1,12 +1,7 @@
 {
   "port": 8080,
-  "libraryDirs": [
-    "./demo/动漫",
-    "./demo/影片"
-  ],
-  "shortsDirs": [
-    "./demo/短视频"
-  ],
+  "libraryDir": "./demo/影库",
+  "shortsDir": "./demo/短视频",
   "scanDepth": 6,
   "accessPassword": "filmbox",
   "videoExts": [

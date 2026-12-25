@@ -4,7 +4,7 @@ import { Swiper, SwiperSlide, type SwiperClass } from 'swiper/react'
 import { Keyboard, Mousewheel } from 'swiper/modules'
 import 'swiper/css'
 import 'swiper/css/mousewheel'
-import { ArrowLeft, ChevronDown, ChevronUp, Play } from 'lucide-react'
+import { ArrowLeft, ChevronDown, ChevronUp, FolderOpen, Play, VolumeX } from 'lucide-react'
 import type { Movie } from '@/types'
 import { cn } from '@/lib/utils'
 import { Cover } from '@/components/Cover'
@@ -26,6 +26,8 @@ export type ClipsFeedProps = {
   /** 自动连播：当前条播完滑到下一条；关闭时每条循环 */
   autoNext: boolean
   onBack: () => void
+  /** 进入短视频目录管理文件 */
+  onManageFiles?: () => void
 }
 
 /** 下 40% 渐变遮罩 */
@@ -38,7 +40,7 @@ const LONG_PRESS_MS = 400
 const BAR_LINGER_MS = 1500
 const MOVE_TOLERANCE = 8
 
-export function ClipsFeed({ movies, autoNext, onBack }: ClipsFeedProps) {
+export function ClipsFeed({ movies, autoNext, onBack, onManageFiles }: ClipsFeedProps) {
   const swiper = useRef<SwiperClass | null>(null)
   const [index, setIndex] = useState(0)
   // 连播时当前条播完滑下一条（到末尾用 rewind 回到第一条）；滑不动就原地重播
@@ -48,6 +50,7 @@ export function ClipsFeed({ movies, autoNext, onBack }: ClipsFeedProps) {
     return (
       <div className="fixed inset-0 z-50 grid place-items-center bg-m-page text-[15px] text-m-fg-2">
         <BackButton onBack={onBack} />
+        {onManageFiles && <ManageButton onClick={onManageFiles} />}
         还没有短视频
       </div>
     )
@@ -74,15 +77,25 @@ export function ClipsFeed({ movies, autoNext, onBack }: ClipsFeedProps) {
 
       <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-28 bg-gradient-to-b from-black/60 to-transparent" />
       <BackButton onBack={onBack} />
+      {onManageFiles && <ManageButton onClick={onManageFiles} />}
     </div>
+  )
+}
+
+function ManageButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button type="button" onClick={onClick} aria-label="管理短视频文件"
+      className="absolute right-3 top-[calc(env(safe-area-inset-top)+8px)] z-[3] inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-m-fg ring-1 ring-white/10 backdrop-blur-md transition-transform active:scale-90 active:bg-black/50">
+      <FolderOpen size={18} />
+    </button>
   )
 }
 
 function BackButton({ onBack }: { onBack: () => void }) {
   return (
     <button type="button" onClick={onBack} aria-label="返回"
-      className="absolute left-2 top-[calc(env(safe-area-inset-top)+6px)] z-[3] inline-flex h-11 w-11 items-center justify-center text-m-fg active:opacity-60">
-      <ArrowLeft size={22} />
+      className="absolute left-3 top-[calc(env(safe-area-inset-top)+8px)] z-[3] inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-m-fg ring-1 ring-white/10 backdrop-blur-md transition-transform active:scale-90 active:bg-black/50">
+      <ArrowLeft size={20} />
     </button>
   )
 }
@@ -100,6 +113,7 @@ interface ClipProps {
 /** 一条短视频：只有当前页播放。点一下暂停 / 继续（进度条露着时点一下是收起进度条）；长按出进度条，左右滑调进度 */
 function Clip({ m, current, near, autoNext, onNext, lockScroll }: ClipProps) {
   const video = useRef<HTMLVideoElement>(null)
+  const [ready, setReady] = useState(false)
   const [paused, setPaused] = useState(false)
   const [muted, setMuted] = useState(false)
   const [blocked, setBlocked] = useState(false)
@@ -225,29 +239,47 @@ function Clip({ m, current, near, autoNext, onNext, lockScroll }: ClipProps) {
       style={{ touchAction: 'none' }} onContextMenu={(e) => e.preventDefault()}
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
       onPointerCancel={() => { if (seekingRef.current) endSeek(false); gesture.current.down = false }}>
+      {/* 加载首帧前只铺柔和暗色渐变底，不放居中大字，避免和中央暂停圆徽重影 */}
+      {!ready && (
+        <div
+          aria-hidden
+          className="absolute inset-0"
+          style={{
+            background: `radial-gradient(120% 100% at 20% 10%, ${m.colors?.[1] || '#242936'}66 0%, ${m.colors?.[0] || '#12151d'} 75%)`,
+          }}
+        />
+      )}
       <video ref={video} src={videoSrc(m)} muted={muted} playsInline preload="auto" onTimeUpdate={onTimeUpdate}
+        onLoadedData={() => setReady(true)}
         onEnded={() => { const v = video.current; if (autoNext && onNext()) return; v?.play().catch(() => {}) }}
-        className="absolute inset-0 h-full w-full object-cover" />
+        className={cn('absolute inset-0 h-full w-full object-cover transition-opacity duration-200', ready ? 'opacity-100' : 'opacity-0')} />
       <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 h-[40%]" style={{ background: SHADE }} />
       {/* 长按 / 滑动调进度时出现的进度条 */}
       <div aria-hidden data-seek-bar className={cn('absolute inset-x-0 z-[4] px-4 transition-opacity duration-200', barVisible ? 'opacity-100' : 'opacity-0')}
         style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 10px)' }}>
         <div className="flex h-6 items-center gap-3 text-[12px] tabular-nums text-white">
           <span className="min-w-11">{fmtTime(barTime)}</span>
-          <div className="relative h-[3px] flex-1 rounded-full bg-white/25">
-            <div className="absolute inset-y-0 left-0 rounded-full bg-m-fg" style={{ width: `${dur ? Math.min(100, (barTime / dur) * 100) : 0}%` }} />
+          <div className="relative h-[3.5px] flex-1 rounded-full bg-white/20">
+            <div className="absolute inset-y-0 left-0 rounded-full bg-m-accent" style={{ width: `${dur ? Math.min(100, (barTime / dur) * 100) : 0}%` }}>
+              <span className="absolute -right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 rounded-full bg-m-fg shadow-[0_1px_6px_rgba(0,0,0,.6)]" />
+            </div>
           </div>
           <span className="min-w-11 text-right">{fmtTime(dur)}</span>
         </div>
       </div>
-      {/* 暂停中：半透明的播放图标，点一下继续 */}
-      {paused && (
-        <Play aria-hidden size={64} fill="currentColor"
-          className="pointer-events-none absolute left-1/2 top-1/2 z-[2] -translate-x-1/2 -translate-y-1/2 text-white/60 drop-shadow-lg" />
-      )}
+      {/* 暂停中：深色磨砂玻璃圆徽 + 圆润居中播放键，与影院播放器统一 */}
+      <div
+        aria-hidden
+        className={cn(
+          'pointer-events-none absolute left-1/2 top-1/2 z-[2] inline-flex h-[68px] w-[68px] -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-[#f2f3f5] ring-1 ring-white/20 shadow-[0_12px_32px_rgba(0,0,0,.48)] backdrop-blur-md transition-all duration-150',
+          paused ? 'scale-100 opacity-100' : 'scale-90 opacity-0',
+        )}
+      >
+        <Play size={26} fill="currentColor" strokeWidth={1.6} strokeLinejoin="round" className="translate-x-0.5" />
+      </div>
       {blocked && (
-        <div className={cn('pointer-events-none absolute left-1/2 z-[2] -translate-x-1/2 rounded-full bg-black/50 px-3 py-1.5 text-[12px] text-white', 'top-[calc(env(safe-area-inset-top)+64px)]')}>
-          点一下开启声音
+        <div className={cn('pointer-events-none absolute left-1/2 z-[2] inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-black/55 px-3.5 py-1.5 text-[12px] text-white backdrop-blur-sm', 'top-[calc(env(safe-area-inset-top)+64px)]')}>
+          <VolumeX size={14} />点一下开启声音
         </div>
       )}
       <ClipInfo m={m} lifted={barVisible} />
@@ -255,24 +287,40 @@ function Clip({ m, current, near, autoNext, onNext, lockScroll }: ClipProps) {
   )
 }
 
-/** 左下信息：片名 / 类型 / 简介（超过两行可展开） */
+/** 过滤服务端给本地硬盘文件填的通用占位说明 */
+const PLACEHOLDER_DESC = '来自本地硬盘的影片'
+
+/** 左下信息：片名 / 来源与真实类型 / 自定义简介（超过两行可展开） */
 function ClipInfo({ m, lifted }: { m: Movie; lifted: boolean }) {
   const desc = useRef<HTMLParagraphElement>(null)
   const [open, setOpen] = useState(false)
   const [canExpand, setCanExpand] = useState(false)
+  const text = m.desc && m.desc.trim() !== PLACEHOLDER_DESC ? m.desc.trim() : ''
+  const tags = [
+    m.author && m.author !== '其他' ? m.author : null,
+    m.studio && m.studio !== '其他' ? m.studio : null,
+    ...(m.genres || []).filter((g) => g && g !== '其他' && g !== m.studio && g !== m.author),
+  ].filter(Boolean)
+
   // 「展开」只在简介真的被截断时出现
   useLayoutEffect(() => {
-    if (open) return
+    setOpen(false)
+    setCanExpand(false)
+  }, [m.id])
+  useLayoutEffect(() => {
+    if (open || !text) return
     const el = desc.current
     if (el && el.scrollHeight > el.clientHeight + 1) setCanExpand(true)
-  }, [open, m.desc])
+  }, [open, text])
 
   return (
     <div className={cn('pointer-events-none absolute left-4 right-16 z-[2] text-m-fg transition-transform duration-200', BOTTOM, lifted && '-translate-y-9')}>
       <h2 className="line-clamp-2 text-[19px] font-semibold leading-[1.3]">{m.title}</h2>
-      <Meta parts={m.genres} className="mt-1 text-[12px] tracking-[.01em] text-m-on-img" />
-      <p ref={desc} className={cn('mt-2 text-[13px] leading-[1.55] tracking-[.01em] text-m-on-img', !open && 'line-clamp-2')}>{m.desc}</p>
-      {canExpand && (
+      {tags.length > 0 && <Meta parts={tags} className="mt-1 text-[12px] tracking-[.01em] text-m-on-img" />}
+      {text && (
+        <p ref={desc} className={cn('mt-2 text-[13px] leading-[1.55] tracking-[.01em] text-m-on-img', !open && 'line-clamp-2')}>{text}</p>
+      )}
+      {text && canExpand && (
         <TextButton className="pointer-events-auto -ml-2 -mt-1 text-m-on-img" onClick={(e) => { e.stopPropagation(); setOpen(!open) }}>
           {open ? <>收起<ChevronUp size={16} /></> : <>展开<ChevronDown size={16} /></>}
         </TextButton>

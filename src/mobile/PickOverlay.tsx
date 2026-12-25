@@ -18,6 +18,8 @@ export type PickOverlayProps = {
   tags?: TagMap
   /** 播放器盖在上面时为 true：点外面不关抽卡 */
   locked?: boolean
+  /** 顶张卡片用真实影片片段当画面 */
+  preview?: boolean
   onClose: () => void
 } & Pick<MobileActions, 'onDetail' | 'onPlay'>
 
@@ -25,7 +27,7 @@ export type PickOverlayProps = {
  * 选片抽卡（全屏）：标题 + 关闭、分类芯片、大牌堆、
  * 「左右滑动换一张」提示。牌堆本身（卡片、滑动、换一部 / 就看这部）在 Deck 里。
  */
-export function PickOverlay({ open, movies, progress, cat: initialCat = '全部', tags = {}, locked = false, onClose, onDetail, onPlay }: PickOverlayProps) {
+export function PickOverlay({ open, movies, progress, cat: initialCat = '全部', tags = {}, locked = false, preview = false, onClose, onDetail, onPlay }: PickOverlayProps) {
   const [cat, setCat] = useState<PickCat>(initialCat)
   // 每次打开都按外壳带来的分类重置
   useEffect(() => { if (open) setCat(initialCat) }, [open, initialCat])
@@ -51,12 +53,16 @@ export function PickOverlay({ open, movies, progress, cat: initialCat = '全部'
           <IconButton label="关闭" onClick={onClose}><X size={20} /></IconButton>
         </div>
 
-        <PickChips items={cats} value={cat} onChange={setCat} ariaLabel="抽卡分类" className="shrink-0" />
+        {cats.length > 0 && (
+          <div className="shrink-0 px-4">
+            <PickChips items={cats} value={cat} onChange={setCat} ariaLabel="抽卡标签" />
+          </div>
+        )}
 
         <div className="min-h-2 flex-1" />
 
         {pool.length > 0 ? (
-          <Deck cards={pool} progress={progress} size="lg" onDetail={onDetail} onPlay={onPlay} className="mt-0 shrink-0" />
+          <Deck cards={pool} progress={progress} size="lg" preview={preview} onDetail={onDetail} onPlay={onPlay} className="mt-0 shrink-0" />
         ) : (
           <div className="mx-4 mt-5 flex h-[435px] shrink-0 flex-col items-center justify-center gap-2 rounded-[18px] bg-m-surface">
             <p className="px-6 text-center text-[15px] leading-[1.5] text-m-fg-2">这里还没有能抽的影片</p>

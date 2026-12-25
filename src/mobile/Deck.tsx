@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { animate, motion, useMotionValue, useReducedMotion, type MotionValue } from 'motion/react'
+import { animate, motion, useMotionValue, useReducedMotion, useTransform, type MotionValue } from 'motion/react'
 import { Play, Shuffle } from 'lucide-react'
 import type { Movie, ProgressMap } from '@/types'
 import { cn } from '@/lib/utils'
@@ -18,6 +18,7 @@ export interface DeckProps {
   cards: Movie[]
   progress: ProgressMap
   size?: 'md' | 'lg'
+  loading?: boolean
   onPlay: (m: Movie) => void
   onDetail: (m: Movie) => void
   className?: string
@@ -38,9 +39,12 @@ const POS: ReadonlyArray<{ y: number; s: number; o: number }> = [
 ]
 const Z: Record<Pos, number> = { '-1': 40, 0: 30, 1: 20, 2: 10, 3: 0 }
 
-const BOX = { md: 'h-[420px]', lg: 'h-[455px]' } as const
-/** 居中靠 margin-left 负一半，不用 translate（transform 归 motion 管） */
-const CARD = { md: 'h-[400px] w-[300px] -ml-[150px]', lg: 'h-[427px] w-[320px] -ml-[160px]' } as const
+const BOX = { md: 'h-[calc(min(400px,54dvh)+20px)]', lg: 'h-[calc(min(427px,56dvh)+20px)]' } as const
+/** 水平居中靠 inset-x-0 mx-auto，不占用 transform（transform 归 motion 管），兼容小屏 / 矮屏自适应 */
+const CARD = {
+  md: 'h-[min(400px,54dvh)] w-[min(300px,calc(100vw-48px))]',
+  lg: 'h-[min(427px,56dvh)] w-[min(320px,calc(100vw-48px))]',
+} as const
 
 const EASE: [number, number, number, number] = [0.2, 0, 0, 1]
 const TWEEN = { duration: 0.22, ease: EASE }
@@ -76,6 +80,8 @@ function StackCard({ m, preview, from, pos, dir, size, eager, reduced, bar, onOp
   const y = useMotionValue(POS[from].y)
   const scale = useMotionValue(POS[from].s)
   const opacity = useMotionValue(POS[from].o)
+  // 横滑超过 36px 时浮现轻量的「换一部」状态提示，松手触发阈值时达到满不透明度
+  const swipeHintOpacity = useTransform(x, [-SWIPE_X, -36, 0, 36, SWIPE_X], [1, 0, 0, 0, 1])
   const dragEndAt = useRef(0)
   const top = pos === 0
 
@@ -119,11 +125,17 @@ function StackCard({ m, preview, from, pos, dir, size, eager, reduced, bar, onOp
     <motion.button type="button" aria-label={m.title} aria-hidden={!top} disabled={!top}
       drag="x" dragListener={top} dragMomentum={false} onDrag={onDrag} onDragEnd={onDragEnd} onClick={onClick}
       style={{ x, y, rotate, scale, opacity, originX: 0.5, originY: 0, zIndex: Z[pos], pointerEvents: top ? 'auto' : 'none' }}
-      className={cn('absolute left-1/2 top-5 block overflow-hidden rounded-[18px] bg-m-surface p-0 text-left text-m-fg shadow-[0_14px_34px_rgba(0,0,0,.42)] will-change-transform', CARD[size])}>
+      className={cn('absolute inset-x-0 top-5 mx-auto block overflow-hidden rounded-[18px] bg-m-surface p-0 text-left text-m-fg shadow-[0_14px_34px_rgba(0,0,0,.42)] will-change-transform', CARD[size])}>
       {videoTop
         ? <PreviewVideo movie={m} mode="clip" startAt={previewStart(m)} active className="absolute inset-0" kind="tall" size="lg" />
         : <Cover movie={m} kind="tall" size="lg" className="absolute inset-0" eager={eager}
             sub={[m.studio, m.durationText].filter(Boolean).join(' / ') || null} />}
+      {top && (
+        <motion.span aria-hidden style={{ opacity: swipeHintOpacity }}
+          className="pointer-events-none absolute left-1/2 top-4 z-10 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-black/65 px-3.5 py-1.5 text-[13px] font-medium text-m-fg backdrop-blur-md">
+          <Shuffle size={14} />换一部
+        </motion.span>
+      )}
       {(m.tall || videoTop) && (
         <>
           <span aria-hidden className="absolute inset-x-0 bottom-0 h-[60%]" style={{ background: SHADE }} />
@@ -140,7 +152,7 @@ function StackCard({ m, preview, from, pos, dir, size, eager, reduced, bar, onOp
   )
 }
 
-export function Deck({ cards, progress, size = 'md', onPlay, onDetail, className, preview = false }: DeckProps) {
+export function Deck({ cards, progress, size = 'md', loading = false, onPlay, onDetail, className, preview = false }: DeckProps) {
   const reduced = useReducedMotion()
   const [seen, setSeen] = useState(cards)
   /** gen：牌堆代号，cards 变化时 +1 让所有牌重新挂载；i：顶张的绝对序号；floor：仍挂载的最小序号，小于 i 说明有一张正在飞出 */
@@ -184,8 +196,10 @@ export function Deck({ cards, progress, size = 'md', onPlay, onDetail, className
   return (
     <div className={cn('mt-3', className)}>
       <div className={cn('relative', BOX[size])}>
-        {n === 0 ? (
-          <div className="absolute inset-x-0 bottom-0 top-5 flex items-center justify-center rounded-[18px] bg-m-surface">
+        {loading ? (
+          <div className={cn('absolute inset-x-0 top-5 mx-auto animate-pulse rounded-[18px] bg-m-surface', CARD[size])} />
+        ) : n === 0 ? (
+          <div className="absolute inset-x-4 bottom-0 top-5 flex items-center justify-center rounded-[18px] bg-m-surface">
             <p className="px-6 text-center text-[15px] leading-[1.5] text-m-fg-2">这里还没有能抽的影片</p>
           </div>
         ) : mounted.map(({ key: k, m, pos, from }) => {
@@ -199,10 +213,10 @@ export function Deck({ cards, progress, size = 'md', onPlay, onDetail, className
         })}
       </div>
       <div className="mt-3.5 flex gap-3 px-4">
-        <Pill variant="glass" className="flex-1" disabled={!n} onClick={() => advance(-1)}>
+        <Pill variant="glass" className="flex-1" disabled={loading || !n} onClick={() => advance(-1)}>
           <Shuffle size={20} />换一部
         </Pill>
-        <Pill variant="solid" className="flex-1" disabled={!n} onClick={() => top && onPlay(top)}>
+        <Pill variant="solid" className="flex-1" disabled={loading || !n} onClick={() => top && onPlay(top)}>
           <Play size={20} fill="currentColor" />就看这部
         </Pill>
       </div>

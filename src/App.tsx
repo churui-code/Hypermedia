@@ -4,8 +4,6 @@ import type { Movie, MovieResponse, ProgressMap } from '@/types'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { LoginScreen } from '@/components/LoginScreen'
 import { MobileLoginScreen } from '@/mobile/LoginScreen'
-import { DetailSheet } from '@/components/DetailSheet'
-import { Player } from '@/components/Player'
 import { DesktopLayout } from '@/layouts/DesktopLayout'
 import { MobileLayout } from '@/layouts/MobileLayout'
 import { getClientType, isTouchLayout } from '@/lib/device'
@@ -23,8 +21,6 @@ export default function App() {
   const [data, setData] = useState<MovieResponse | null>(null)
   const [progress, setProgress] = useState<ProgressMap>({})
   const [watchlist, setWatchlist] = useState<string[]>(() => loadWatchlist())
-  const [detailMovie, setDetailMovie] = useState<Movie | null>(null)
-  const [playerMovie, setPlayerMovie] = useState<Movie | null>(null)
   const [error, setError] = useState('')
   const client = getClientType()
   const touch = isTouchLayout(client)
@@ -38,9 +34,9 @@ export default function App() {
     checkSession().then((s) => { if (s.authenticated) setAuthenticated(true) }).catch(() => {})
   }, [authenticated])
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (forceRefresh = false) => {
     try {
-      const [movieData, serverProgress] = await Promise.all([fetchMovies(), fetchProgress()])
+      const [movieData, serverProgress] = await Promise.all([fetchMovies(forceRefresh), fetchProgress()])
       setData(movieData)
       setProgress({ ...serverProgress, ...loadLocalProgress() })
       setError('')
@@ -64,11 +60,6 @@ export default function App() {
       return next
     })
     pushProgress(id, item)
-  }, [])
-
-  const handlePlay = useCallback((m: Movie) => {
-    setDetailMovie(null)
-    setPlayerMovie(m)
   }, [])
 
   const handleActor = useCallback((actor: string) => {
@@ -102,35 +93,28 @@ export default function App() {
     setAuthenticated(false)
     setData(null)
     setProgress({})
-    setDetailMovie(null)
-    setPlayerMovie(null)
   }, [])
 
   if (!authenticated) {
     return touch ? <MobileLoginScreen onSuccess={() => setAuthenticated(true)} /> : <LoginScreen onSuccess={() => setAuthenticated(true)} />
   }
 
+  const noop = () => {}
   const layoutProps = {
     data, progress, error, onReload: reload,
-    onDetail: setDetailMovie, onPlay: handlePlay, onActor: handleActor,
+    onDetail: noop, onPlay: noop, onActor: handleActor,
     onClearHistory: handleClearHistory, onClearProgress: handleClearProgress, onToast: showToast,
     onLogout: handleLogout,
     watchlist,
     onToggleWatchlist: handleToggleWatchlist,
   }
 
-  // 移动端的详情 / 播放器浮层由 MobileLayout 自己持有；桌面端沿用居中弹窗 + 播放器
   return (
     <TooltipProvider>
       {touch ? (
         <MobileLayout {...layoutProps} onProgress={onProgress} />
       ) : (
-        <>
-          <DesktopLayout {...layoutProps} />
-          <DetailSheet movie={detailMovie} onClose={() => setDetailMovie(null)} onPlay={handlePlay} onActor={handleActor} />
-          <Player movie={playerMovie} savedProgress={playerMovie ? progress[playerMovie.id] : undefined}
-            onClose={() => setPlayerMovie(null)} onProgress={onProgress} />
-        </>
+        <DesktopLayout {...layoutProps} onProgress={onProgress} />
       )}
       <Toaster position="top-center" theme="dark" toastOptions={{ style: { background: '#20222a', color: '#f2f3f5', border: '1px solid rgba(255,255,255,.09)', fontSize: '13px' } }} />
     </TooltipProvider>

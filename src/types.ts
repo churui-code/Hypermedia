@@ -32,8 +32,15 @@ export interface Movie {
   root?: number | null
   rel?: string
   dir?: string
-  /** 来源：按目录约定是根目录下第二层文件夹名（片商 / 分类 / 作者 / 其他） */
+  /** 来源：通用影库与短视频的第一层目录名（片源名称） */
   studio?: string | null
+  /** 作者：短视频第二层目录名（短视频/片源名称/作者/影片） */
+  author?: string | null
+  /** 服务端媒体缓存状态（命中时前端零抽帧直出，彻底消除 4K 卡片抢带宽） */
+  hasThumb?: boolean
+  hasPreview?: boolean
+  thumbUrl?: string | null
+  previewUrl?: string | null
   /** 合集 / 多集：文件夹里多个视频合成一部作品时的分集列表（各集有自己的 id，播放和进度按集记） */
   episodes?: Episode[]
   /** 作为某部作品的分集时指向该作品 */
@@ -79,6 +86,10 @@ export interface MovieResponse {
   actors: string[]
   source: 'disk' | 'demo'
   movieDirs: string[]
+  libraryDir?: string
+  shortsDir?: string
+  libraryDirs?: string[]
+  shortsDirs?: string[]
   total: number
   /** 服务端下发的局域网访问地址（如 http://192.168.1.8:8080），「我的」页展示给家人用 */
   lanUrls?: string[]
@@ -86,6 +97,24 @@ export interface MovieResponse {
   roots?: BrowseRoot[]
   /** 每个根目录下的一级文件夹，首页「影库目录」直接列这些 */
   folders?: Array<{ root: number; entries: Array<{ name: string; rel: string }> }>
+  /** 服务端能力：索引引擎（sqlite/json）与 ffmpeg / ffprobe 就绪状态 */
+  capabilities?: { engine: 'sqlite' | 'json'; ffmpeg: boolean; ffprobe: boolean }
+}
+
+export interface CacheStatus {
+  engine: 'sqlite' | 'json'
+  ffmpeg: boolean
+  ffprobe: boolean
+  ffmpegVersion?: string
+  totalFiles: number
+  probedFiles: number
+  thumbCount: number
+  previewCount: number
+  cacheBytes: number
+  cacheSizeText: string
+  queueLength: number
+  activeStreams: number
+  warming: boolean
 }
 
 export interface ProgressItem {

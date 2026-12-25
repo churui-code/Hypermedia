@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import { CircleAlert, Eye, EyeOff } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { ApiError, login } from '@/lib/api'
@@ -16,6 +16,7 @@ export interface MobileLoginScreenProps {
 const WRONG = '口令不对，请再试一次'
 
 export function MobileLoginScreen({ onSuccess }: MobileLoginScreenProps) {
+  const inputRef = useRef<HTMLInputElement>(null)
   const [password, setPassword] = useState('')
   const [show, setShow] = useState(false)
   const [error, setError] = useState('')
@@ -23,7 +24,12 @@ export function MobileLoginScreen({ onSuccess }: MobileLoginScreenProps) {
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault()
-    if (busy || !password) return
+    if (busy) return
+    if (!password.trim()) {
+      setError('请输入访问口令')
+      inputRef.current?.focus()
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -41,7 +47,7 @@ export function MobileLoginScreen({ onSuccess }: MobileLoginScreenProps) {
     <div className="flex min-h-dvh flex-col bg-m-page px-6 pt-[calc(env(safe-area-inset-top)+16px)]">
       <Brand size="lg" className="mt-5 justify-center" />
 
-      <form onSubmit={submit} className="my-auto py-6" aria-busy={busy}>
+      <form onSubmit={submit} className="mx-auto my-auto w-full max-w-[400px] py-6" aria-busy={busy}>
         <h1 className="mb-5 text-center text-[24px] font-semibold leading-[1.25] text-m-fg">输入访问口令</h1>
 
         <div className={cn(
@@ -49,6 +55,7 @@ export function MobileLoginScreen({ onSuccess }: MobileLoginScreenProps) {
           error && 'shadow-[inset_0_0_0_1px_rgba(242,243,245,0.5)]',
         )}>
           <input
+            ref={inputRef}
             id="login-input" type={show ? 'text' : 'password'} value={password}
             autoComplete="current-password" placeholder="口令" aria-label="访问口令"
             aria-invalid={error ? true : undefined} aria-describedby={error ? 'login-error' : undefined}
@@ -68,7 +75,9 @@ export function MobileLoginScreen({ onSuccess }: MobileLoginScreenProps) {
           </p>
         )}
 
-        <Pill variant="solid" type="submit" disabled={busy} className="mt-5 h-12 w-full text-[16px]">进入映室</Pill>
+        <Pill variant="solid" type="submit" disabled={busy} className="mt-5 h-12 w-full text-[16px]">
+          {busy ? '正在验证…' : '进入映室'}
+        </Pill>
       </form>
 
       <p className="mb-8 text-center text-[13px] leading-[1.5] tracking-[.01em] text-m-fg-3">不知道口令？问一下架设映室的家人</p>

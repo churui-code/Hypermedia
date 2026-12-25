@@ -9,10 +9,8 @@ import type { TagMap } from '@/lib/local'
 /** 一级视图：首页是根，搜索 / 我的 是二级页，短视频是全屏模式（都没有底栏） */
 export type Tab = 'home' | 'clips' | 'search' | 'mine' | 'browse'
 
-export type PickCat = '全部' | '没看完的' | string
-export const PICK_CATS: ReadonlyArray<PickCat> = ['全部', '没看完的']
-export const SEARCH_CATS = ['全部', '电影', '动画', '纪录片'] as const
-export type SearchCat = (typeof SEARCH_CATS)[number]
+export type PickCat = '全部' | string
+export type SearchCat = string
 
 /** 每个页面都会拿到的动作 */
 export interface MobileActions {
@@ -53,17 +51,25 @@ export function resumeText(sec: number): string {
   const m = Math.max(1, Math.round(sec / 60))
   return m >= 60 ? `从 ${Math.floor(m / 60)}小时${String(m % 60).padStart(2, '0')}分 继续` : `从 ${m}分钟 继续`
 }
-/** 元信息各段（过滤空值），页面用细竖线分隔，不用「·」 */
-export function metaParts(m: Movie, parts: Array<'year' | 'duration' | 'resolution' | 'format' | 'size' | 'category' | 'genre'> = ['year', 'duration', 'genre']): string[] {
+/** 元信息各段（过滤空值及无效占位如「—」「其他」），页面用细竖线分隔，不用「·」 */
+export function metaParts(m: Movie, parts: Array<'year' | 'duration' | 'resolution' | 'format' | 'size' | 'category' | 'genre' | 'studio' | 'episodes'> = ['studio', 'episodes', 'year', 'duration', 'genre']): string[] {
   const out: string[] = []
+  const push = (v: string | null | undefined) => {
+    if (!v) return
+    const s = v.trim()
+    if (!s || s === '—' || s === '-' || s === '其他' || out.includes(s)) return
+    out.push(s)
+  }
   for (const k of parts) {
-    if (k === 'year' && m.year) out.push(String(m.year))
-    else if (k === 'duration' && m.durationText) out.push(m.durationText)
-    else if (k === 'resolution' && m.resolution) out.push(m.resolution)
-    else if (k === 'format' && m.format) out.push(m.format.toUpperCase())
-    else if (k === 'size' && m.sizeText) out.push(m.sizeText)
-    else if (k === 'category' && m.category) out.push(m.category)
-    else if (k === 'genre' && m.genres?.[0]) out.push(m.genres[0])
+    if (k === 'year' && m.year) push(String(m.year))
+    else if (k === 'duration' && m.durationText) push(m.durationText)
+    else if (k === 'resolution') push(m.resolution)
+    else if (k === 'format' && m.format) push(m.format.toUpperCase())
+    else if (k === 'size' && m.sizeText) push(m.sizeText)
+    else if (k === 'category') push(m.category)
+    else if (k === 'genre') push(m.genres?.find((g) => g && g !== '其他'))
+    else if (k === 'studio') push(m.studio)
+    else if (k === 'episodes' && m.episodes?.length) push(`共 ${m.episodes.length} 集`)
   }
   return out
 }
@@ -115,20 +121,23 @@ export function continueList(movies: Movie[], progress: ProgressMap): Movie[] {
     .sort((a, b) => (b.p.updatedAt || 0) - (a.p.updatedAt || 0))
     .map((x) => x.m)
 }
-/** 抽卡牌堆池：短视频、MKV、分集条目不进牌堆；「没看完的」只抽有进度的；其它按标签 */
-export function pickPool(movies: Movie[], cat: PickCat, progress: ProgressMap, tags: TagMap = {}): Movie[] {
+/** 抽卡牌堆池：短视频、MKV、分集条目不进牌堆；「全部」抽全部，其余按用户手动标签筛选 */
+export function pickPool(movies: Movie[], cat: PickCat, _progress?: ProgressMap, tags: TagMap = {}): Movie[] {
   return movies.filter((m) => {
     if (isClip(m) || isHidden(m) || !isPlayable(m)) return false
     if (cat === '全部') return true
-    if (cat === '没看完的') return !!workProgress(m, progress)
     return (tags[m.id] || []).includes(cat)
   })
 }
-/** 分类芯片：「全部」「没看完的」+ 用户打过的标签（按用的影片数排序） */
+/** 分类芯片：纯手动标签体系——没有自定义标签时返回空数组（整行隐藏），有标签时返回「全部」+ 按使用数排序的标签 */
 export function pickCatsFor(movies: Movie[], tags: TagMap = {}): PickCat[] {
   const count = new Map<string, number>()
-  for (const m of movies) for (const t of tags[m.id] || []) count.set(t, (count.get(t) || 0) + 1)
-  return ['全部', '没看完的', ...[...count.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')).map(([t]) => t)]
+  for (const m of movies) {
+    if (isClip(m) || isHidden(m) || !isPlayable(m)) continue
+    for (const t of tags[m.id] || []) count.set(t, (count.get(t) || 0) + 1)
+  }
+  if (count.size === 0) return []
+  return ['全部', ...[...count.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')).map(([t]) => t)]
 }
 /** 所有打过的标签（添加时做联想） */
 export function allTags(tags: TagMap): string[] {
@@ -154,38 +163,20 @@ function titleIndex(m: Movie): number {
 }
 
 /* ---------- 搜索 ---------- */
-export type Suggestion = { text: string; type: '影片' | '演员' | '类型' | '分类'; head: boolean }
-export function searchMatch(m: Movie, q: string): boolean {
+export function searchMatch(m: Movie, q: string, movieTags: string[] = []): boolean {
   if (isHidden(m)) return false
-  const ql = q.toLowerCase()
-  return m.title.includes(q)
+  const ql = q.trim().toLowerCase()
+  if (!ql) return false
+  return m.title.toLowerCase().includes(ql)
     || (m.original || '').toLowerCase().includes(ql)
-    || m.category === q
-    || (m.genres || []).some((g) => g.includes(q))
-    || (m.actors || []).some((a) => a.includes(q))
-    || (!!m.series && m.series.name.includes(q))
-    || (m.dir || '').split('/').some((seg) => seg.includes(q))
-}
-export function suggest(movies: Movie[], q: string): Suggestion[] {
-  const out: Suggestion[] = [], seen = new Set<string>()
-  const add = (text: string, type: Suggestion['type']) => {
-    if (!text || seen.has(text)) return
-    seen.add(text); out.push({ text, type, head: text.startsWith(q) })
-  }
-  movies.forEach((m) => { if (m.title.includes(q) || (m.original || '').toLowerCase().includes(q.toLowerCase())) add(m.title, '影片') })
-  movies.forEach((m) => (m.actors || []).forEach((a) => { if (a.includes(q)) add(a, '演员') }))
-  movies.forEach((m) => (m.genres || []).forEach((g) => { if (g.includes(q)) add(g, '类型') }))
-  movies.forEach((m) => { if (m.category.includes(q)) add(m.category, '分类') })
-  return out.sort((a, b) => Number(b.head) - Number(a.head)).slice(0, 8)
-}
-/** 热门搜索词：片名（按内部权重排序，不展示评分）、演员、类型，附结果数 */
-export function trendingWords(movies: Movie[]): Array<{ word: string; count: number }> {
-  const words: string[] = []
-  const works = movies.filter((m) => !isHidden(m))
-  ;[...works].sort((a, b) => (b.rating || 0) - (a.rating || 0)).slice(0, 3).forEach((m) => words.push(m.title))
-  works.forEach((m) => m.studio && words.push(m.studio))
-  works.forEach((m) => (m.actors || []).slice(0, 1).forEach((a) => words.push(a)))
-  return Array.from(new Set(words)).slice(0, 5).map((w) => ({ word: w, count: movies.filter((m) => searchMatch(m, w)).length }))
+    || m.category.toLowerCase().includes(ql)
+    || (m.studio || '').toLowerCase().includes(ql)
+    || (m.author || '').toLowerCase().includes(ql)
+    || (m.genres || []).some((g) => g.toLowerCase().includes(ql))
+    || (m.actors || []).some((a) => a.toLowerCase().includes(ql))
+    || (!!m.series && m.series.name.toLowerCase().includes(ql))
+    || (m.dir || '').split('/').some((seg) => seg.toLowerCase().includes(ql))
+    || movieTags.some((t) => t.toLowerCase().includes(ql))
 }
 /** 首页「按主演翻看」那一行的演员：出演最多的那位 */
 export function topActor(movies: Movie[]): { actor: string; list: Movie[] } | null {

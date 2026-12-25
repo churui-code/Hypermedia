@@ -1,17 +1,18 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { TriangleAlert } from 'lucide-react'
 import type { LayoutProps } from '@/layout'
 import type { Movie } from '@/types'
 import { lanHost } from '@/lib/lan'
 import { loadSearchHistory, saveSearchHistory, loadClipsAutonext, saveClipsAutonext, loadCardPreview, saveCardPreview, loadTags, saveTags, type TagMap } from '@/lib/local'
 import {
-  type Tab, type PickCat, type SearchCat,
+  type Tab, type PickCat,
   isClip, isPlayable, pickPool, pickCatsFor, shuffle, episodeToPlay, episodeAsMovie, allTags,
 } from '@/mobile/contract'
 import { HomeScreen } from '@/mobile/HomeScreen'
 import { PickOverlay } from '@/mobile/PickOverlay'
 import { DetailSheet } from '@/mobile/DetailSheet'
-import { SearchScreen } from '@/mobile/SearchScreen'
+import { SearchScreen, type SearchScope } from '@/mobile/SearchScreen'
 import { MineScreen } from '@/mobile/MineScreen'
 import { BrowseScreen } from '@/mobile/BrowseScreen'
 import { ConfirmDialog } from '@/mobile/ConfirmDialog'
@@ -24,6 +25,16 @@ type ProgressHandler = (id: string, position: number, duration: number, title: s
 interface MobileLayoutProps extends LayoutProps { onProgress: ProgressHandler }
 
 type Confirm = { title: string; text: string; okLabel: string; onOk: () => void }
+type BrowseLoc = { root: number | null; path: string }
+
+/** 计算片库当前目录的上一级；返回 null 表示已经在当前入口目录最顶层（返回即退出片库） */
+function parentBrowse(loc: BrowseLoc): BrowseLoc | null {
+  if (loc.path) {
+    const idx = loc.path.lastIndexOf('/')
+    return { root: loc.root, path: idx > 0 ? loc.path.slice(0, idx) : '' }
+  }
+  return null
+}
 
 /** 浏览器历史里的每一层：二级页、浮层都算一层；系统返回键 = 关掉最上面一层 */
 type Layer = Tab | 'detail' | 'pick' | 'player' | 'confirm'
@@ -51,28 +62,96 @@ export function MobileLayout({
   // 历史栈：当前打开的层（从底到顶）。用 ref 同步读写，history 和 state 一起更新
   const [layers, setLayers] = useState<Layer[]>([])
   const layersRef = useRef<Layer[]>([])
-  // 片库当前所在的根目录 / 文件夹；每一级目录也压一条历史，系统返回键 = 回上一级
-  const [browseAt, setBrowseAt] = useState({ root: 0, path: '' })
-  const browseRef = useRef(browseAt)
+  // 影库根目录列表（ref 供 popstate 实时读取）
+  const roots = useMemo(() => data?.roots || [], [data])
+  const rootsRef = useRef(roots)
+  rootsRef.current = roots
+  // 片库当前位置：root === null 表示「片库」顶层（列出所有根目录文件夹）；
+  // 浏览器历史栈只为子目录维护至多 1 条哨兵记录，确保返回永远按目录层级逐级向上，不回放乱序跳转历史
+  const [browseAt, setBrowseAt] = useState<BrowseLoc>({ root: null, path: '' })
+  const browseRef = useRef<BrowseLoc>(browseAt)
   browseRef.current = browseAt
+  const browseSubRef = useRef(false)
+  const skipPopUpRef = useRef(false)
+  // 在片库里点开搜索后、选中某个文件夹：先退掉 search 层，popstate 回到 browse 后再跳进目标文件夹
+  const pendingBrowseRef = useRef<BrowseLoc | null>(null)
   const applyStack = (next: Layer[], mode: 'push' | 'replace' = 'push') => {
     layersRef.current = next
     setLayers(next)
-    const state = { yingshi: next, browse: browseRef.current }
+    const state = { yingshi: next, browse: browseRef.current, browseSub: browseSubRef.current }
     if (mode === 'push') history.pushState(state, '')
     else history.replaceState(state, '')
   }
   const has = (k: Layer) => layers.includes(k)
   const closeTop = () => { if (layersRef.current.length) history.back() }
-  const closeAll = () => { const n = layersRef.current.length; if (n) history.go(-n) }
+  const closeAll = () => {
+    const n = layersRef.current.length + (browseSubRef.current ? 1 : 0)
+    if (n) { skipPopUpRef.current = true; history.go(-n) }
+  }
   useEffect(() => {
-    history.replaceState({ yingshi: [], browse: { root: 0, path: '' } }, '')
+    history.replaceState({ yingshi: [], browse: { root: null, path: '' }, browseSub: false }, '')
     const onPop = () => {
+      const prevLayers = layersRef.current
+      const prevBrowse = browseRef.current
+      const prevSub = browseSubRef.current
       const st = history.state?.yingshi
-      layersRef.current = Array.isArray(st) ? st : []
-      setLayers(layersRef.current)
+      const nextLayers: Layer[] = Array.isArray(st) ? st : []
+      const nextSub = Boolean(history.state?.browseSub)
       const b = history.state?.browse
-      if (b && typeof b.root === 'number' && typeof b.path === 'string') { browseRef.current = b; setBrowseAt(b) }
+      const nextBrowse: BrowseLoc = (b && (typeof b.root === 'number' || b.root === null) && typeof b.path === 'string')
+        ? { root: b.root, path: b.path }
+        : { root: null, path: '' }
+
+      // 系统返回键在片库子目录里按下：按目录树只退回上一级，而非直接跳回顶层
+      const poppedBrowseSub = prevSub && !nextSub
+        && prevLayers.length === nextLayers.length
+        && nextLayers[nextLayers.length - 1] === 'browse'
+      if (poppedBrowseSub) {
+        if (skipPopUpRef.current) {
+          skipPopUpRef.current = false
+        } else {
+          const parent = parentBrowse(prevBrowse)
+          if (parent && parentBrowse(parent) !== null) {
+            browseRef.current = parent
+            setBrowseAt(parent)
+            browseSubRef.current = true
+            history.pushState({ yingshi: nextLayers, browse: parent, browseSub: true }, '')
+            return
+          }
+        }
+      } else {
+        skipPopUpRef.current = false
+      }
+
+      layersRef.current = nextLayers
+      setLayers(nextLayers)
+      browseSubRef.current = nextSub
+      browseRef.current = nextBrowse
+      setBrowseAt(nextBrowse)
+
+      // 搜索层刚被退掉、且带有待跳转的文件夹目标：立刻切到目标目录
+      const pending = pendingBrowseRef.current
+      if (pending && nextLayers[nextLayers.length - 1] === 'browse') {
+        pendingBrowseRef.current = null
+        const willSub = parentBrowse(pending) !== null
+        if (!nextSub && willSub) {
+          browseRef.current = pending
+          setBrowseAt(pending)
+          browseSubRef.current = true
+          history.pushState({ yingshi: nextLayers, browse: pending, browseSub: true }, '')
+        } else if (nextSub && willSub) {
+          browseRef.current = pending
+          setBrowseAt(pending)
+          history.replaceState({ yingshi: nextLayers, browse: pending, browseSub: true }, '')
+        } else if (nextSub && !willSub) {
+          skipPopUpRef.current = true
+          history.back()
+        } else {
+          browseRef.current = pending
+          setBrowseAt(pending)
+          history.replaceState({ yingshi: nextLayers, browse: pending, browseSub: false }, '')
+        }
+      }
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
@@ -90,19 +169,26 @@ export function MobileLayout({
   const [cardPreview, setCardPreview] = useState(() => loadCardPreview())
   // 用户手动打的标签（影片 id → 标签），首页牌堆的分类
   const [tags, setTags] = useState<TagMap>(() => loadTags())
-  // 目录浏览落点：从首页进哪个根目录的哪个文件夹
-  const roots = useMemo(() => data?.roots || [], [data])
 
-  // 搜索：输入中 / 已提交 两套状态
-  const [searchTyping, setSearchTyping] = useState('')
-  const [searchQ, setSearchQ] = useState<string | null>(null)
-  const [searchCat, setSearchCat] = useState<SearchCat>('全部')
+  // 搜索：实时输入词 + 可选目录范围（从片库子目录进入时带入）+ 搜索历史
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchScope, setSearchScope] = useState<SearchScope | null>(null)
   const [searchHistory, setSearchHistory] = useState<string[]>(() => loadSearchHistory())
+
+  const saveHistoryWord = useCallback((q: string) => {
+    const v = q.trim()
+    if (!v) return
+    setSearchHistory((prev) => {
+      const next = [v, ...prev.filter((x) => x !== v)].slice(0, 8)
+      saveSearchHistory(next)
+      return next
+    })
+  }, [])
 
   const pickCats = useMemo(() => pickCatsFor(movies, tags), [movies, tags])
   const everyTag = useMemo(() => allTags(tags), [tags])
-  // 当前分类被删掉（标签没了）就回到「全部」
-  useEffect(() => { if (!pickCats.includes(pickCat)) setPickCat('全部') }, [pickCats, pickCat])
+  // 当前标签被删掉或全部清空时回到「全部」
+  useEffect(() => { if (pickCat !== '全部' && !pickCats.includes(pickCat)) setPickCat('全部') }, [pickCats, pickCat])
   // 首页牌堆：换分类或换一批时重新洗牌；短视频、MKV、分集条目不进牌堆
   const deckCards = useMemo(() => shuffle(pickPool(movies, pickCat, progress, tags)), [movies, pickCat, progress, tags, deckGen])
   const pickOpen = has('pick')
@@ -112,23 +198,65 @@ export function MobileLayout({
 
   const go = useCallback((t: Tab) => {
     if (t === 'home') { closeAll(); return }
+    if (t === 'search') setSearchScope(null)
     applyStack([...layersRef.current, t])
   }, [])
 
   const openSearch = useCallback((q: string) => {
     const v = q.trim()
     if (!v) return
-    setSearchTyping(v); setSearchQ(v); setSearchCat('全部')
-    setSearchHistory((prev) => { const next = [v, ...prev.filter((x) => x !== v)].slice(0, 8); saveSearchHistory(next); return next })
-    // 从详情 / 抽卡里点演员进搜索：这两层被搜索替换掉
+    setSearchQuery(v)
+    setSearchScope(null)
+    saveHistoryWord(v)
+    // 如果已经在搜索层上打开了详情：退掉上层浮层即可停在搜索并展示新关键词，不重复压栈
     const base = layersRef.current.filter((k) => k !== 'detail' && k !== 'pick')
+    if (base[base.length - 1] === 'search') {
+      const drop = layersRef.current.length - base.length
+      if (drop > 0) history.go(-drop)
+      return
+    }
     applyStack([...base, 'search'], base.length === layersRef.current.length ? 'push' : 'replace')
+  }, [saveHistoryWord])
+
+  // 从片库顶栏打开搜索（带入当前目录范围）
+  const openBrowseSearch = useCallback((scope: SearchScope | null) => {
+    setSearchQuery('')
+    setSearchScope(scope)
+    applyStack([...layersRef.current, 'search'])
+  }, [])
+
+  // 在搜索视图里点击文件夹：直接跳进对应入口目录
+  const openFolderFromSearch = useCallback((root: number, path: string) => {
+    const target: BrowseLoc = { root, path }
+    if (layersRef.current.includes('browse')) {
+      pendingBrowseRef.current = target
+      history.back()
+      return
+    }
+    const rootLoc: BrowseLoc = { root, path: '' }
+    const nextLayers: Layer[] = [...layersRef.current.filter((k) => k !== 'search'), 'browse']
+    const willSub = parentBrowse(target) !== null
+    layersRef.current = nextLayers
+    setLayers(nextLayers)
+    if (willSub) {
+      history.replaceState({ yingshi: nextLayers, browse: rootLoc, browseSub: false }, '')
+      browseRef.current = target
+      setBrowseAt(target)
+      browseSubRef.current = true
+      history.pushState({ yingshi: nextLayers, browse: target, browseSub: true }, '')
+    } else {
+      browseRef.current = rootLoc
+      setBrowseAt(rootLoc)
+      browseSubRef.current = false
+      history.replaceState({ yingshi: nextLayers, browse: rootLoc, browseSub: false }, '')
+    }
   }, [])
 
   const actions = useMemo(() => ({
     // 分集条目点开详情时进它所属的作品
     onDetail: (m: Movie) => { const target = (m.parentId && allMovies.find((x) => x.id === m.parentId)) || m; setDetail(target); if (!layersRef.current.includes('detail')) applyStack([...layersRef.current, 'detail']) },
     onPlay: (m: Movie) => {
+      if (layersRef.current.includes('player')) return
       // 合集：接着没看完的那集，否则第一集
       const target = m.episodes?.length ? (() => { const e = episodeToPlay(m, progress); return e ? episodeAsMovie(m, e) : null })() : m
       if (!target) { onToast('这一部没有能播放的集'); return }
@@ -149,13 +277,61 @@ export function MobileLayout({
       return copy
     })
   }, [])
-  // 进片库、或在片库里进某个文件夹 / 切根目录：都压一条历史，返回键逐级退
-  const openBrowse = useCallback((root: number, path: string) => {
-    const at = { root, path }
-    browseRef.current = at
-    setBrowseAt(at)
+  // 打开影库或短视频文件夹：直接落到对应入口根目录（去掉多余的只读根目录列表层）
+  const openBrowseRoot = useCallback((kind: 'library' | 'shorts' = 'library') => {
+    const rs = rootsRef.current
+    const match = rs.find((r) => r.kind === kind) || rs[0]
+    const initial: BrowseLoc = { root: match ? match.id : null, path: '' }
+    browseRef.current = initial
+    setBrowseAt(initial)
+    browseSubRef.current = false
     if (!layersRef.current.includes('browse')) applyStack([...layersRef.current, 'browse'])
-    else applyStack(layersRef.current)
+    else applyStack(layersRef.current, 'replace')
+  }, [])
+
+  const openBrowse = useCallback(() => openBrowseRoot('library'), [openBrowseRoot])
+
+  // 在片库内进入文件夹或点面包屑跳转：子目录始终复用同一条哨兵历史，绝不堆积冗余返回步骤
+  const navigateBrowse = useCallback((root: number | null, path: string) => {
+    const next: BrowseLoc = { root, path }
+    const wasSub = browseSubRef.current
+    const willSub = parentBrowse(next) !== null
+    if (!wasSub && willSub) {
+      browseRef.current = next
+      setBrowseAt(next)
+      browseSubRef.current = true
+      history.pushState({ yingshi: layersRef.current, browse: next, browseSub: true }, '')
+    } else if (wasSub && willSub) {
+      browseRef.current = next
+      setBrowseAt(next)
+      history.replaceState({ yingshi: layersRef.current, browse: next, browseSub: true }, '')
+    } else if (wasSub && !willSub) {
+      // 跨入口切到另一个入口顶层时通过 pendingBrowseRef 在弹掉哨兵后同步落点与 history.state
+      pendingBrowseRef.current = next
+      skipPopUpRef.current = true
+      history.back()
+    } else {
+      browseRef.current = next
+      setBrowseAt(next)
+      history.replaceState({ yingshi: layersRef.current, browse: next, browseSub: false }, '')
+    }
+  }, [])
+
+  // 片库左上角返回：有上一级退回上一级，到达当前入口顶层直接退回上一层（首页或短视频）
+  const browseBack = useCallback(() => {
+    const parent = parentBrowse(browseRef.current)
+    if (!parent) {
+      closeTop()
+      return
+    }
+    if (parentBrowse(parent) !== null) {
+      browseRef.current = parent
+      setBrowseAt(parent)
+      history.replaceState({ yingshi: layersRef.current, browse: parent, browseSub: true }, '')
+    } else {
+      skipPopUpRef.current = true
+      history.back()
+    }
   }, [])
 
   // 详情里的演员标签、桌面端的演员事件：都带着词进搜索
@@ -164,13 +340,6 @@ export function MobileLayout({
     window.addEventListener('filmbox:actor', onActor)
     return () => window.removeEventListener('filmbox:actor', onActor)
   }, [actions])
-
-  const commitSearch = useCallback((q: string) => {
-    const v = q.trim()
-    if (!v) return
-    setSearchTyping(v); setSearchQ(v); setSearchCat('全部')
-    setSearchHistory((prev) => { const next = [v, ...prev.filter((x) => x !== v)].slice(0, 8); saveSearchHistory(next); return next })
-  }, [])
 
   const clearProgress = useCallback(async () => {
     await onClearProgress()
@@ -193,37 +362,51 @@ export function MobileLayout({
         </div>
       )}
 
-      {/* 短视频是盖在首页上的全屏模式，返回时首页保持在原位 */}
-      {(tab === 'home' || tab === 'clips' || tab === 'browse') && (
+      {/* 短视频、片库、搜索都是盖在首页上的全屏层，返回时首页保持原位；被其他层遮挡时关闭牌堆视频预览省连接 */}
+      {(tab === 'home' || tab === 'clips' || tab === 'browse' || tab === 'search') && (
         <HomeScreen movies={movies} progress={progress} pickCat={pickCat} pickCats={pickCats} deckCards={deckCards}
-          onPickCat={setPickCat} roots={roots} onBrowse={openBrowse} preview={cardPreview} {...actions} />
+          onPickCat={setPickCat} onOpenBrowse={openBrowse}
+          preview={cardPreview && tab === 'home' && !detailOpen && !pickOpen && !playerOpen}
+          loading={!data && !error} {...actions} />
       )}
       {tab === 'clips' && (
         <Suspense fallback={<div className="fixed inset-0 z-50 bg-m-page" />}>
-          <ClipsFeed movies={clips} autoNext={clipsAutonext} onBack={closeTop} />
+          <ClipsFeed
+            movies={clips}
+            autoNext={clipsAutonext}
+            onBack={closeTop}
+            onManageFiles={roots.some((r) => r.kind === 'shorts') ? () => openBrowseRoot('shorts') : undefined}
+          />
         </Suspense>
       )}
-      {tab === 'browse' && (
+      {has('browse') && (
         <div className="fixed inset-0 z-30 overflow-y-auto bg-m-page">
-          <BrowseScreen key={`${browseAt.root}:${browseAt.path}`} root={browseAt.root} path={browseAt.path}
-            roots={data?.roots || []} movies={allMovies} progress={progress}
-            onBack={closeTop} onNavigate={openBrowse} onDetail={actions.onDetail}
-            onOpenClips={() => applyStack([...layersRef.current.filter((k) => k !== 'browse'), 'clips'], 'replace')} />
+          <BrowseScreen root={browseAt.root} path={browseAt.path}
+            roots={roots} folders={data?.folders || []} movies={allMovies} progress={progress}
+            onBack={browseBack} onNavigate={navigateBrowse} onDetail={actions.onDetail}
+            onOpenClips={() => applyStack([...layersRef.current, 'clips'])}
+            onOpenSearch={openBrowseSearch}
+            onLibraryChanged={onReload}
+            onToast={onToast} />
         </div>
       )}
       {tab === 'search' && (
-        <SearchScreen movies={movies} value={searchTyping} committed={searchQ} cat={searchCat} history={searchHistory}
-          onChange={(q) => { setSearchTyping(q); if (!q.trim()) setSearchQ(null) }}
-          onSubmit={commitSearch}
-          onClear={() => { setSearchTyping(''); setSearchQ(null); setSearchCat('全部') }}
-          onCat={setSearchCat}
-          onDeleteHistory={(q) => setSearchHistory((prev) => { const next = prev.filter((x) => x !== q); saveSearchHistory(next); return next })}
-          onClearHistory={() => { setSearchHistory([]); saveSearchHistory([]) }}
-          onDetail={actions.onDetail} onBack={closeTop} />
+        <div className="fixed inset-0 z-40 overflow-y-auto bg-m-page">
+          <SearchScreen movies={allMovies} roots={roots} folders={data?.folders || []} progress={progress}
+            tags={tags} allTags={everyTag} value={searchQuery} history={searchHistory} scope={searchScope}
+            onChange={setSearchQuery}
+            onSaveHistory={saveHistoryWord}
+            onClear={() => setSearchQuery('')}
+            onDeleteHistory={(q) => setSearchHistory((prev) => { const next = prev.filter((x) => x !== q); saveSearchHistory(next); return next })}
+            onClearHistory={() => { setSearchHistory([]); saveSearchHistory([]) }}
+            onOpenFolder={openFolderFromSearch}
+            onDetail={actions.onDetail} onBack={closeTop} />
+        </div>
       )}
       {tab === 'mine' && (
         <MineScreen data={data} movies={movies} progress={progress} watchlist={watchlist}
-          onRescan={() => { onReload(); onToast('正在重新扫描影片库') }}
+          onRescan={() => { onReload(true); onToast('正在增量重新扫描影片库') }}
+          onDirsSaved={(msg) => { onReload(true); onToast(msg) }}
           onCopyLan={() => {
             const host = lanHost(data?.lanUrls, typeof location !== 'undefined' ? location : undefined)
             const url = host ? `http://${host}` : ''
@@ -236,7 +419,11 @@ export function MobileLayout({
             // 退出前把这些历史层一起清掉，下次登录时返回键才是干净的（等确认框自己那层先退掉）
             onOk: () => {
               onLogout()
-              setTimeout(() => { const st = history.state?.yingshi; if (Array.isArray(st) && st.length) history.go(-st.length) }, 150)
+              setTimeout(() => {
+                const st = history.state
+                const n = (Array.isArray(st?.yingshi) ? st.yingshi.length : 0) + (st?.browseSub ? 1 : 0)
+                if (n) { skipPopUpRef.current = true; history.go(-n) }
+              }, 150)
             },
           })}
           onBack={closeTop} autoNext={clipsAutonext} onAutoNextChange={(on) => { setClipsAutonext(on); saveClipsAutonext(on) }}
@@ -250,10 +437,12 @@ export function MobileLayout({
         locked={playerOpen}
         inWatchlist={detailMovie ? watchlist.includes(detailMovie.id) : false}
         onClose={closeTop} {...actions} />
-      <PickOverlay open={pickOpen} movies={movies} progress={progress} cat={pickCat} tags={tags} locked={playerOpen}
+      <PickOverlay open={pickOpen} movies={movies} progress={progress} cat={pickCat} tags={tags} locked={playerOpen} preview={cardPreview && !detailOpen && !playerOpen}
         onClose={closeTop} onDetail={actions.onDetail} onPlay={actions.onPlay} />
-      <Suspense fallback={null}><MobilePlayer movie={playerOpen ? player : null} savedProgress={playerOpen && player ? progress[player.id] : undefined}
-        onClose={closeTop} onProgress={onProgress} /></Suspense>
+      <Suspense fallback={playerOpen ? createPortal(<div className="pointer-events-auto fixed inset-0 z-[70] bg-black" />, document.body) : null}>
+        <MobilePlayer movie={playerOpen ? player : null} savedProgress={playerOpen && player ? progress[player.id] : undefined}
+          onClose={closeTop} onProgress={onProgress} />
+      </Suspense>
       <ConfirmDialog open={confirmOpen} onOpenChange={(o) => !o && closeTop()}
         title={confirm?.title || ''} text={confirm?.text || ''} okLabel={confirm?.okLabel || '确定'}
         onOk={() => { confirm?.onOk() }} />
