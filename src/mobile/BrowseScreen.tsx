@@ -331,20 +331,45 @@ export function BrowseScreen({
         </PageTop>
       )}
 
-      {/* 常驻面包屑路径条：固定 h-10 + 底部分隔线，层级切换时下方网格完全不跳动 */}
+      {/* 常驻路径条：顶层直接切换 影库 / 短视频 页签，进入子目录后显示面包屑，固定 h-10 不跳动 */}
       <nav aria-label="目录路径" className="flex h-10 items-center border-b border-m-line px-4 text-[13px] font-medium">
-        <div ref={crumbRef} className="no-scrollbar flex min-w-0 flex-1 items-center overflow-x-auto">
-          {crumbs.map((c, i) => (
-            <span key={`${i}:${c.label}`} className="flex shrink-0 items-center">
-              {i > 0 && <ChevronRight size={14} className="mx-0.5 text-m-fg-3/70" aria-hidden />}
-              {c.onClick && !selecting ? (
-                <Crumb onClick={c.onClick}>{c.label}</Crumb>
-              ) : (
-                <span className={cn('px-1', i === crumbs.length - 1 ? 'text-m-fg' : 'text-m-fg-3')}>{c.label}</span>
-              )}
-            </span>
-          ))}
-        </div>
+        {!path && roots.length > 1 && !selecting && !isMoving ? (
+          <div role="tablist" className="flex h-full min-w-0 flex-1 items-center gap-5">
+            {roots.map((r) => {
+              const active = r.id === root
+              const label = r.kind === 'shorts' ? '短视频' : '影库'
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => { if (!active) onNavigate(r.id, '') }}
+                  className={cn(
+                    'relative inline-flex h-full items-center text-[13.5px] transition-colors',
+                    active ? 'font-semibold text-m-fg' : 'text-m-fg-3 active:text-m-fg-2',
+                  )}
+                >
+                  {label}
+                  {active && <span className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-m-accent" />}
+                </button>
+              )
+            })}
+          </div>
+        ) : (
+          <div ref={crumbRef} className="no-scrollbar flex min-w-0 flex-1 items-center overflow-x-auto">
+            {crumbs.map((c, i) => (
+              <span key={`${i}:${c.label}`} className="flex shrink-0 items-center">
+                {i > 0 && <ChevronRight size={14} className="mx-0.5 text-m-fg-3/70" aria-hidden />}
+                {c.onClick && !selecting ? (
+                  <Crumb onClick={c.onClick}>{c.label}</Crumb>
+                ) : (
+                  <span className={cn('px-1', i === crumbs.length - 1 ? 'text-m-fg' : 'text-m-fg-3')}>{c.label}</span>
+                )}
+              </span>
+            ))}
+          </div>
+        )}
         {itemCount != null && (
           <span className="ml-2 shrink-0 text-[12px] font-normal tabular-nums text-m-fg-3">{itemCount} 项</span>
         )}

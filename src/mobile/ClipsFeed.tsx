@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import SwiperCore from 'swiper'
 import { Swiper, SwiperSlide, type SwiperClass } from 'swiper/react'
 import { Keyboard, Mousewheel } from 'swiper/modules'
 import 'swiper/css'
 import 'swiper/css/mousewheel'
-import { ArrowLeft, ChevronDown, ChevronUp, FolderOpen, Play, VolumeX } from 'lucide-react'
+import { ArrowLeft, Check, ChevronDown, ChevronUp, Play, Shuffle, User, VolumeX, X } from 'lucide-react'
 import type { Movie } from '@/types'
 import { cn } from '@/lib/utils'
 import { Cover } from '@/components/Cover'
-import { seekSecPerWidth, videoSrc } from './contract'
+import { buildClipFeed, clipAuthorKey, clipAuthors, seekSecPerWidth, videoSrc } from './contract'
 import { Meta, TextButton } from './ui'
 import { fmtTime } from '@/lib/utils'
 
@@ -26,8 +26,6 @@ export type ClipsFeedProps = {
   /** 自动连播：当前条播完滑到下一条；关闭时每条循环 */
   autoNext: boolean
   onBack: () => void
-  /** 进入短视频目录管理文件 */
-  onManageFiles?: () => void
 }
 
 /** 下 40% 渐变遮罩 */
@@ -40,17 +38,55 @@ const LONG_PRESS_MS = 400
 const BAR_LINGER_MS = 1500
 const MOVE_TOLERANCE = 8
 
-export function ClipsFeed({ movies, autoNext, onBack, onManageFiles }: ClipsFeedProps) {
+export function ClipsFeed({ movies, autoNext, onBack }: ClipsFeedProps) {
+  const authors = useMemo(() => clipAuthors(movies), [movies])
+  const [authorKey, setAuthorKey] = useState<string | null>(null)
+  const [list, setList] = useState<Movie[]>(() => buildClipFeed(movies, null))
+  const [pickerOpen, setPickerOpen] = useState(false)
   const swiper = useRef<SwiperClass | null>(null)
+  const prevMoviesRef = useRef(movies)
   const [index, setIndex] = useState(0)
   // 连播时当前条播完滑下一条（到末尾用 rewind 回到第一条）；滑不动就原地重播
   const next = useCallback(() => swiper.current?.slideNext(300) ?? false, [])
 
-  if (!movies.length) {
+  useEffect(() => {
+    if (prevMoviesRef.current === movies) return
+    prevMoviesRef.current = movies
+    const validKey = authorKey && movies.some((m) => clipAuthorKey(m) === authorKey) ? authorKey : null
+    if (validKey !== authorKey) setAuthorKey(validKey)
+    setList(buildClipFeed(movies, validKey))
+    setIndex(0)
+  }, [movies, authorKey])
+
+  useLayoutEffect(() => {
+    const s = swiper.current
+    if (!s) return
+    s.update()
+    s.slideTo(0, 0, false)
+    setIndex(0)
+  }, [list])
+
+  useEffect(() => {
+    const s = swiper.current
+    if (s) s.allowTouchMove = !pickerOpen
+  }, [pickerOpen])
+
+  const activeAuthor = useMemo(
+    () => (authorKey ? authors.find((a) => a.key === authorKey) || null : null),
+    [authors, authorKey],
+  )
+  const currentId = list[index]?.id ?? null
+
+  const selectAuthor = useCallback((nextKey: string | null, keepCurrent = false) => {
+    setAuthorKey(nextKey)
+    setList(buildClipFeed(movies, nextKey, keepCurrent ? currentId : null))
+    setPickerOpen(false)
+  }, [movies, currentId])
+
+  if (!list.length) {
     return (
       <div className="fixed inset-0 z-50 grid place-items-center bg-m-page text-[15px] text-m-fg-2">
         <BackButton onBack={onBack} />
-        {onManageFiles && <ManageButton onClick={onManageFiles} />}
         还没有短视频
       </div>
     )
@@ -66,28 +102,124 @@ export function ClipsFeed({ movies, autoNext, onBack, onManageFiles }: ClipsFeed
         onSwiper={(s) => { swiper.current = s; setIndex(s.realIndex) }}
         onSlideChange={(s) => setIndex(s.realIndex)}
       >
-        {movies.map((m, i) => (
+        {list.map((m, i) => (
           <SwiperSlide key={m.id}>
             {/* 只在当前条前后各一条挂载视频，上百条也不卡 */}
-            <Clip m={m} current={i === index} near={Math.abs(i - index) <= 1} autoNext={autoNext} onNext={next}
-              lockScroll={(lock) => { const s = swiper.current; if (s) s.allowTouchMove = !lock }} />
+            <Clip
+              m={m}
+              current={i === index}
+              near={Math.abs(i - index) <= 1}
+              single={list.length <= 1}
+              autoNext={autoNext}
+              onNext={next}
+              authorLocked={authorKey !== null && clipAuthorKey(m) === authorKey}
+              onToggleAuthor={(key) => selectAuthor(authorKey === key ? null : key, true)}
+              lockScroll={(lock) => { const s = swiper.current; if (s) s.allowTouchMove = !lock && !pickerOpen }}
+            />
           </SwiperSlide>
         ))}
       </Swiper>
 
       <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 z-[2] h-28 bg-gradient-to-b from-black/60 to-transparent" />
       <BackButton onBack={onBack} />
-      {onManageFiles && <ManageButton onClick={onManageFiles} />}
+      {authors.length > 0 && (
+        <div className="absolute right-3 top-[calc(env(safe-area-inset-top)+8px)] z-[3] flex items-center gap-1.5">
+          {activeAuthor && (
+            <button
+              type="button"
+              onClick={() => selectAuthor(null, true)}
+              aria-label="退出博主循环"
+              className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/40 text-m-fg ring-1 ring-white/10 backdrop-blur-md transition-transform active:scale-90"
+            >
+              <X size={16} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setPickerOpen(true)}
+            className={cn(
+              'inline-flex h-10 max-w-[56vw] items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium backdrop-blur-md transition-transform active:scale-95',
+              activeAuthor
+                ? 'bg-m-btn text-m-btn-fg'
+                : 'bg-black/35 text-m-fg ring-1 ring-white/10',
+            )}
+          >
+            {activeAuthor ? <User size={14} className="shrink-0" /> : <Shuffle size={14} className="shrink-0" />}
+            <span className="truncate">{activeAuthor ? activeAuthor.name : '全部随机'}</span>
+            <ChevronDown size={14} className="shrink-0 opacity-75" />
+          </button>
+        </div>
+      )}
+      {pickerOpen && (
+        <div
+          className="absolute inset-0 z-20 flex flex-col justify-end bg-black/60 backdrop-blur-[2px]"
+          onClick={() => setPickerOpen(false)}
+          onTouchMove={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+        >
+          <div
+            className="max-h-[70dvh] rounded-t-3xl border-t border-white/10 bg-m-surface pb-[calc(env(safe-area-inset-bottom)+16px)] pt-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 h-1 w-9 rounded-full bg-white/20" />
+            <div className="flex items-center justify-between px-5 pb-2.5">
+              <h3 className="text-[15px] font-semibold text-m-fg">选择循环范围</h3>
+              <button
+                type="button"
+                onClick={() => setPickerOpen(false)}
+                aria-label="关闭"
+                className="grid h-8 w-8 place-items-center rounded-full bg-white/[.08] text-m-fg-2 active:bg-white/[.14]"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="no-scrollbar max-h-[54dvh] space-y-1 overflow-y-auto px-3">
+              <button
+                type="button"
+                onClick={() => selectAuthor(null, false)}
+                className={cn(
+                  'flex w-full items-center justify-between rounded-2xl px-3.5 py-3 text-left text-[14px] transition-colors',
+                  !authorKey ? 'bg-white/[.1] font-medium text-white' : 'text-m-fg-2 active:bg-white/[.06]',
+                )}
+              >
+                <span className="inline-flex items-center gap-2.5">
+                  <Shuffle size={15} />全部随机
+                </span>
+                <span className="inline-flex items-center gap-2 text-[12px] tabular-nums text-m-fg-3">
+                  {movies.length} 条
+                  {!authorKey && <Check size={15} className="text-m-accent" />}
+                </span>
+              </button>
+              {authors.map((a) => {
+                const active = a.key === authorKey
+                return (
+                  <button
+                    key={a.key}
+                    type="button"
+                    onClick={() => selectAuthor(a.key, false)}
+                    className={cn(
+                      'flex w-full items-center justify-between gap-3 rounded-2xl px-3.5 py-3 text-left transition-colors',
+                      active ? 'bg-white/[.1] font-medium text-white' : 'text-m-fg-2 active:bg-white/[.06]',
+                    )}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[14px]">{a.name}</span>
+                      {a.studio && a.studio !== '其他' && (
+                        <span className="mt-0.5 block truncate text-[12px] text-m-fg-3">{a.studio}</span>
+                      )}
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-2 text-[12px] tabular-nums text-m-fg-3">
+                      {a.count} 条
+                      {active && <Check size={15} className="text-m-accent" />}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
-  )
-}
-
-function ManageButton({ onClick }: { onClick: () => void }) {
-  return (
-    <button type="button" onClick={onClick} aria-label="管理短视频文件"
-      className="absolute right-3 top-[calc(env(safe-area-inset-top)+8px)] z-[3] inline-flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-m-fg ring-1 ring-white/10 backdrop-blur-md transition-transform active:scale-90 active:bg-black/50">
-      <FolderOpen size={18} />
-    </button>
   )
 }
 
@@ -104,14 +236,17 @@ interface ClipProps {
   m: Movie
   current: boolean
   near: boolean
+  single: boolean
   autoNext: boolean
   onNext: () => boolean
+  authorLocked: boolean
+  onToggleAuthor: (key: string) => void
   /** 调进度期间锁住上下翻页 */
   lockScroll: (lock: boolean) => void
 }
 
 /** 一条短视频：只有当前页播放。点一下暂停 / 继续（进度条露着时点一下是收起进度条）；长按出进度条，左右滑调进度 */
-function Clip({ m, current, near, autoNext, onNext, lockScroll }: ClipProps) {
+function Clip({ m, current, near, single, autoNext, onNext, authorLocked, onToggleAuthor, lockScroll }: ClipProps) {
   const video = useRef<HTMLVideoElement>(null)
   const [ready, setReady] = useState(false)
   const [paused, setPaused] = useState(false)
@@ -141,10 +276,10 @@ function Clip({ m, current, near, autoNext, onNext, lockScroll }: ClipProps) {
     if (!near) return
     const v = video.current
     if (!v) return
-    v.loop = !autoNext
+    v.loop = !autoNext || single
     if (current && !paused) tryPlay(v)
     else if (!v.paused) v.pause()
-  }, [near, current, paused, autoNext, tryPlay])
+  }, [near, current, single, paused, autoNext, tryPlay])
 
   const clearBarTimer = () => window.clearTimeout(barTimer.current)
   // 进度条出现后，松手再留 3 秒；期间再滑会重新计时
@@ -282,7 +417,7 @@ function Clip({ m, current, near, autoNext, onNext, lockScroll }: ClipProps) {
           <VolumeX size={14} />点一下开启声音
         </div>
       )}
-      <ClipInfo m={m} lifted={barVisible} />
+      <ClipInfo m={m} lifted={barVisible} authorLocked={authorLocked} onToggleAuthor={onToggleAuthor} />
     </div>
   )
 }
@@ -290,14 +425,14 @@ function Clip({ m, current, near, autoNext, onNext, lockScroll }: ClipProps) {
 /** 过滤服务端给本地硬盘文件填的通用占位说明 */
 const PLACEHOLDER_DESC = '来自本地硬盘的影片'
 
-/** 左下信息：片名 / 来源与真实类型 / 自定义简介（超过两行可展开） */
-function ClipInfo({ m, lifted }: { m: Movie; lifted: boolean }) {
+/** 左下信息：片名 / 博主（点击只看TA）与来源 / 自定义简介（超过两行可展开） */
+function ClipInfo({ m, lifted, authorLocked, onToggleAuthor }: { m: Movie; lifted: boolean; authorLocked: boolean; onToggleAuthor: (key: string) => void }) {
   const desc = useRef<HTMLParagraphElement>(null)
   const [open, setOpen] = useState(false)
   const [canExpand, setCanExpand] = useState(false)
   const text = m.desc && m.desc.trim() !== PLACEHOLDER_DESC ? m.desc.trim() : ''
+  const aKey = clipAuthorKey(m)
   const tags = [
-    m.author && m.author !== '其他' ? m.author : null,
     m.studio && m.studio !== '其他' ? m.studio : null,
     ...(m.genres || []).filter((g) => g && g !== '其他' && g !== m.studio && g !== m.author),
   ].filter(Boolean)
@@ -316,7 +451,25 @@ function ClipInfo({ m, lifted }: { m: Movie; lifted: boolean }) {
   return (
     <div className={cn('pointer-events-none absolute left-4 right-16 z-[2] text-m-fg transition-transform duration-200', BOTTOM, lifted && '-translate-y-9')}>
       <h2 className="line-clamp-2 text-[19px] font-semibold leading-[1.3]">{m.title}</h2>
-      {tags.length > 0 && <Meta parts={tags} className="mt-1 text-[12px] tracking-[.01em] text-m-on-img" />}
+      {(aKey || tags.length > 0) && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+          {aKey && (
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); onToggleAuthor(aKey) }}
+              className={cn(
+                'pointer-events-auto inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-medium backdrop-blur-md transition-transform active:scale-95',
+                authorLocked ? 'bg-m-btn text-m-btn-fg' : 'bg-white/15 text-white',
+              )}
+            >
+              <User size={11} />
+              <span>{m.author}</span>
+              <span className="opacity-75">{authorLocked ? '· 循环中' : '· 只看TA'}</span>
+            </button>
+          )}
+          {tags.length > 0 && <Meta parts={tags} className="text-[12px] tracking-[.01em] text-m-on-img" />}
+        </div>
+      )}
       {text && (
         <p ref={desc} className={cn('mt-2 text-[13px] leading-[1.55] tracking-[.01em] text-m-on-img', !open && 'line-clamp-2')}>{text}</p>
       )}

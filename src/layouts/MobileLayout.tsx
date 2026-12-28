@@ -269,10 +269,10 @@ export function MobileLayout({
     onOpenPick: () => { if (!layersRef.current.includes('pick')) applyStack([...layersRef.current, 'pick']) },
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [go, openSearch, onToggleWatchlist, onToast, allMovies, progress])
-  // 打开影库或短视频文件夹：直接落到对应入口根目录（去掉多余的只读根目录列表层）
-  const openBrowseRoot = useCallback((kind: 'library' | 'shorts' = 'library') => {
+  // 打开片库：直接落到影库根目录（页内可切换影库 / 短视频）
+  const openBrowse = useCallback(() => {
     const rs = rootsRef.current
-    const match = rs.find((r) => r.kind === kind) || rs[0]
+    const match = rs.find((r) => r.kind === 'library') || rs[0]
     const initial: BrowseLoc = { root: match ? match.id : null, path: '' }
     browseRef.current = initial
     setBrowseAt(initial)
@@ -280,8 +280,6 @@ export function MobileLayout({
     if (!layersRef.current.includes('browse')) applyStack([...layersRef.current, 'browse'])
     else applyStack(layersRef.current, 'replace')
   }, [])
-
-  const openBrowse = useCallback(() => openBrowseRoot('library'), [openBrowseRoot])
 
   // 在片库内进入文件夹或点面包屑跳转：子目录始终复用同一条哨兵历史，绝不堆积冗余返回步骤
   const navigateBrowse = useCallback((root: number | null, path: string) => {
@@ -367,7 +365,6 @@ export function MobileLayout({
             movies={clips}
             autoNext={clipsAutonext}
             onBack={closeTop}
-            onManageFiles={roots.some((r) => r.kind === 'shorts') ? () => openBrowseRoot('shorts') : undefined}
           />
         </Suspense>
       )}

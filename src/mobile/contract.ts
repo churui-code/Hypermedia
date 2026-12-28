@@ -197,3 +197,37 @@ export function shuffle<T>(arr: T[]): T[] {
   for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]] }
   return a
 }
+
+/* ---------- 短视频博主（对应 短视频/片源名称/作者/ 文件夹层级） ---------- */
+export interface ClipAuthor {
+  key: string
+  name: string
+  studio: string | null
+  count: number
+}
+
+export function clipAuthorKey(m: Movie): string | null {
+  return m.author ? `${m.studio || ''}/${m.author}` : null
+}
+
+export function clipAuthors(movies: Movie[]): ClipAuthor[] {
+  const map = new Map<string, ClipAuthor>()
+  for (const m of movies) {
+    const key = clipAuthorKey(m)
+    if (!key || !m.author) continue
+    const hit = map.get(key)
+    if (hit) hit.count++
+    else map.set(key, { key, name: m.author, studio: m.studio || null, count: 1 })
+  }
+  return [...map.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'))
+}
+
+export function buildClipFeed(movies: Movie[], authorKey: string | null, keepId?: string | null): Movie[] {
+  const pool = authorKey ? movies.filter((m) => clipAuthorKey(m) === authorKey) : movies
+  const picked = pool.length ? pool : movies
+  if (keepId) {
+    const cur = picked.find((m) => m.id === keepId)
+    if (cur) return [cur, ...shuffle(picked.filter((m) => m.id !== keepId))]
+  }
+  return shuffle(picked)
+}
